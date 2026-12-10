@@ -870,19 +870,15 @@ fn act_on_controls(s: &mut State, act: u32) {
 
 /// The file's value of option `o` becomes `to`: written to the file at
 /// once, and given to the title at once or at the next start.
-pub(super) fn change(s: &mut State, o: usize, to: Pick) {
+fn apply_one(s: &mut State, o: usize, to: Pick) -> Option<String> {
     let opt = &mut s.opts[o];
     if opt.wanted == to {
-        return;
+        return None;
     }
     let (was, def) = (opt.text(opt.wanted), opt.def);
     opt.wanted = to;
     let text = to.map_or("default", |i| def.choices[i].text);
     s.file.set(def.key, text, def.page);
-    let saved = match save(&s.path, &s.file.text()) {
-        Ok(()) => format!("written to {}", s.path.display()),
-        Err(e) => format!("not written to {} ({e})", s.path.display()),
-    };
     let opt = &mut s.opts[o];
     let when = match opt.when(s.live) {
         w @ (When::Now | When::Reset) if !def.target.in_block() => {
@@ -907,12 +903,36 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
         }
         When::Start(why) => format!("at the next start ({why})"),
     };
-    println!(
-        "settings       menu: {} {} -> {}, {when}; {saved}",
-        def.key,
-        was,
-        opt.text(to)
-    );
+    Some(format!("{} {} -> {}, {when}", def.key, was, opt.text(to)))
+}
+
+pub(super) fn change(s: &mut State, o: usize, to: Pick) {
+    let Some(msg) = apply_one(s, o, to) else {
+        return;
+    };
+    let saved = match save(&s.path, &s.file.text()) {
+        Ok(()) => format!("written to {}", s.path.display()),
+        Err(e) => format!("not written to {} ({e})", s.path.display()),
+    };
+    println!("settings       menu: {msg}; {saved}");
+}
+
+/// Applies many option changes and writes `settings.ini` once.
+pub(super) fn change_batch(s: &mut State, changes: &[(usize, Pick)]) {
+    let mut changed = 0usize;
+    for &(o, to) in changes {
+        if apply_one(s, o, to).is_some() {
+            changed += 1;
+        }
+    }
+    if changed == 0 {
+        return;
+    }
+    let saved = match save(&s.path, &s.file.text()) {
+        Ok(()) => format!("written to {}", s.path.display()),
+        Err(e) => format!("not written to {} ({e})", s.path.display()),
+    };
+    println!("settings       menu: batch applied {changed} changes; {saved}");
 }
 
 /// Words / characters of `text` in lines of at most `width` display columns.

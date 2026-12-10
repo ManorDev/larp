@@ -519,3 +519,72 @@ fn in_play_splits_creations_from_their_blob_and_compiled() {
     driver.assert_calls(&[Call::Accepted(BLOB_A)]);
     assert_eq!(in_play_counts(), (from_blob, compiled));
 }
+
+#[test]
+fn bucket_index_parses_hex_prefix_and_rejects_invalid() {
+    assert_eq!(bucket_index("a3f01234"), Some(0xa3));
+    assert_eq!(bucket_index("00ff"), Some(0x00));
+    assert_eq!(bucket_index("FF00"), Some(0xff));
+    assert_eq!(bucket_index("z"), None);
+    assert_eq!(bucket_index("zz00"), None);
+}
+
+#[test]
+fn compile_gate_limits_concurrency_and_releases_on_drop() {
+    let gate = CompileGate::new(2);
+    let p1 = gate.acquire();
+    let p2 = gate.acquire();
+    assert_eq!(*gate.in_flight.lock().unwrap(), 2);
+    drop(p1);
+    assert_eq!(*gate.in_flight.lock().unwrap(), 1);
+    let p3 = gate.acquire();
+    assert_eq!(*gate.in_flight.lock().unwrap(), 2);
+    drop((p2, p3));
+    assert_eq!(*gate.in_flight.lock().unwrap(), 0);
+}
+
+#[test]
+fn disk_index_populates_from_disk_and_concurrent_writes_do_not_collide() {
+    let scratch = Scratch::new();
+    let store = disk(&scratch.0, A);
+    let key_b = "11112222333344445555666677778888";
+
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let _ = pipeline_in(
+                Some(&store),
+                PSO,
+                "graphics",
+                |_| Ok(Arc::<[u8]>::from(BLOB_A)),
+                |p| Ok(p.clone()),
+            );
+        });
+        scope.spawn(|| {
+            let _ = pipeline_in(
+                Some(&store),
+                key_b,
+                "graphics",
+                |_| Ok(Arc::<[u8]>::from(BLOB_B)),
+                |p| Ok(p.clone()),
+            );
+        });
+    });
+
+    assert!(store.on_disk(PSO));
+    assert!(store.on_disk(key_b));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !store.pending.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    // Give the writer thread a moment after popping from `pending` to finish `rename`.
+    for _ in 0..200 {
+        let reopened = disk(&scratch.0, A);
+        if reopened.on_disk(PSO) && reopened.on_disk(key_b) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let reopened = disk(&scratch.0, A);
+    assert!(reopened.on_disk(PSO));
+    assert!(reopened.on_disk(key_b));
+}

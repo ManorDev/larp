@@ -3525,8 +3525,6 @@ pub(crate) struct HostList {
     /// is opened again, given back ([`HostList::release`]) or dropped. The
     /// list's is `None` once given back: it holds nothing to run then.
     leases: Mutex<[Option<crate::allocators::Lease>; 3]>,
-    /// The pipelines the list binds, for reports of slow submissions.
-    pipelines: Mutex<std::collections::BTreeSet<String>>,
     /// The work its indirect executions may still do (`indirect`): a
     /// shader-writable word, zeroed when the list is submitted, and after
     /// it what the clamp notes about mesh records. In memory the CPU maps.
@@ -4910,6 +4908,8 @@ struct Deferred {
     /// The objects of `kept`, by interface pointer: each is kept once
     /// however often the list's commands name it.
     kept_ids: FastSet<usize>,
+    /// Pipelines bound in this recording, recorded once per PSO on first bind.
+    pipelines: Vec<std::sync::Arc<str>>,
     /// Host copies whose card buffer is the layer's that the list's commands
     /// read or write, each once, by pointer ([`HostList::hold_copy`]).
     copies_held: FastMap<usize, std::sync::Arc<crate::shadow::Shadow>>,
@@ -4990,6 +4990,7 @@ impl Deferred {
             upload_bytes,
             kept,
             kept_ids,
+            pipelines,
             copies_held,
             held,
             refreshed,
@@ -5017,6 +5018,7 @@ impl Deferred {
         *upload_bytes = 0;
         kept.reuse();
         kept_ids.reuse();
+        pipelines.reuse();
         copies_held.reuse();
         held.reuse();
         refreshed.reuse();
@@ -6723,7 +6725,7 @@ fn say_blocked_copy(list: &HostList, dst: usize, src: usize, len: usize, by_copy
         .filter(|&&(_, a, b)| a < src + len && src < b || a < dst + len && dst < b)
         .map(|&(o, a, b)| format!("{a:#x}..{b:#x} by {o:#x}"))
         .collect();
-    let pipelines: Vec<String> = list.pipelines.lock().unwrap_or_else(|e| e.into_inner()).iter().take(4).cloned().collect();
+    let pipelines: Vec<String> = list.pipelines_snapshot().into_iter().take(4).collect();
     tracing::debug!(
         dst = format_args!("{dst:#x}"),
         src = format_args!("{src:#x}"),
@@ -8007,7 +8009,6 @@ impl Host {
                 prelude,
                 behind: OnceLock::new(),
                 leases: Mutex::new([lease, None, None]),
-                pipelines: Mutex::default(),
                 budget: OnceLock::new(),
                 card_budget: OnceLock::new(),
                 indirect_args: Mutex::default(),
@@ -11499,7 +11500,7 @@ impl Host {
                             let held = if timing_on() { &runs[i..=i] } else { &runs[..] };
                             tracing::warn!(lists = held.len(), submission = this_submission, "host submission: not finished after 5 s; its lists follow");
                             for (n, run) in held.iter().enumerate() {
-                                let pipelines = run.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                                let pipelines = run.pipelines_snapshot();
                                 let notes = run.notes.lock().unwrap_or_else(|e| e.into_inner());
                                 tracing::warn!("  unfinished list {n}: {} commands, pipelines {pipelines:?}", notes.len());
                                 // (all of them: the one the card stopped in may be the
@@ -11570,7 +11571,7 @@ impl Host {
         crate::copystat::card_waited(gpu.as_micros() as u64, || {
             let pipelines: std::collections::BTreeSet<String> = runs
                 .iter()
-                .flat_map(|l| l.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone())
+                .flat_map(|l| l.pipelines_snapshot())
                 .collect();
             let text = format!("{} lists, pipelines {pipelines:?}", runs.len());
             text.chars().take(1200).collect()
@@ -11579,7 +11580,7 @@ impl Host {
         if gpu > std::time::Duration::from_millis(250) {
             let pipelines: std::collections::BTreeSet<String> = runs
                 .iter()
-                .flat_map(|l| l.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone())
+                .flat_map(|l| l.pipelines_snapshot())
                 .collect();
             tracing::warn!(ms = gpu.as_millis(), lists = runs.len(), ?pipelines, "host submission: slow, over 250 ms");
         }
@@ -11588,7 +11589,7 @@ impl Host {
             // Flights sent ahead were settled before this submission was
             // sent: the card stood in one of these lists.
             for (n, run) in runs.iter().enumerate() {
-                let pipelines = run.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let pipelines = run.pipelines_snapshot();
                 tracing::error!("the submission at the removal, list {n} of {}: pipelines {pipelines:?}", runs.len());
             }
             fail(format_args!(
@@ -11778,7 +11779,7 @@ impl Host {
                     if done > 0 {
                         text.push_str(&in_flight(history, &markers, done as usize));
                     } else if let Some(r) = run {
-                        let pipelines = r.pipelines.lock().unwrap_or_else(|e| e.into_inner());
+                        let pipelines = r.pipelines_snapshot();
                         text.push_str(&format!(", its pipelines {pipelines:?}"));
                     }
                 }
@@ -12116,7 +12117,6 @@ impl HostList {
         self.dirty.store(false, Ordering::Relaxed);
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pass_state.store(false, Ordering::Relaxed);
-        self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.repeat.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
@@ -12233,12 +12233,21 @@ impl HostList {
     /// submission ([`HostList::layouts_submitted`]); the list names the
     /// texture for the order between the host queues ([`Touch`]), as
     /// written where the entry says so.
-    pub(crate) fn stated(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, sub: [u32; 6], layout: u32, written: bool) {
-        {
-            let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
-            named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy)).write |= written;
+    /// Batched [`Self::stated_batch`] for `barriers::title_groups`: locks `named` and `entries` once per barrier call.
+    pub(crate) fn stated_batch<'a>(
+        &self,
+        items: impl IntoIterator<Item = (&'a std::sync::Arc<crate::resource::HostTexture>, [u32; 6], u32, bool)>,
+    ) {
+        let mut iter = items.into_iter().peekable();
+        if iter.peek().is_none() {
+            return;
         }
-        self.entries.lock().unwrap_or_else(|e| e.into_inner()).push((copy.clone(), sub, layout));
+        let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        for (copy, sub, layout, written) in iter {
+            named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy)).write |= written;
+            entries.push((copy.clone(), sub, layout));
+        }
     }
 
     /// The list is submitted, in the title's order: its textures are in
@@ -12681,12 +12690,18 @@ impl HostList {
             && self.named.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 
-    /// Notes a pipeline the list binds.
-    pub(crate) fn used_pipeline(&self, name: &str) {
-        let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
-        if !pipelines.contains(name) {
-            pipelines.insert(name.to_owned());
-        }
+    /// Notes a synthetic layer pipeline name (e.g. RT builds / position copies).
+    pub(crate) fn note_pipeline(&self, name: &'static str) {
+        self.deferred().pipelines.push(std::sync::Arc::from(name));
+    }
+
+    /// Snapshot of pipelines bound in this list, for slow-submission / hang / error logs.
+    fn pipelines_snapshot(&self) -> std::collections::BTreeSet<String> {
+        self.deferred()
+            .pipelines
+            .iter()
+            .map(|name| name.as_ref().to_owned())
+            .collect()
     }
 
     fn deferred(&self) -> std::sync::MutexGuard<'_, Deferred> {
@@ -13375,6 +13390,23 @@ impl HostList {
         }
     }
 
+    /// Keeps `pso` and `root` alive until the list is reset and records `name`
+    /// once per unique `pso` under a single `deferred` lock.
+    pub(crate) fn keep_pipeline(&self, pso: &impl Interface, root: &impl Interface, name: &std::sync::Arc<str>) {
+        let mut deferred = self.deferred();
+        if deferred.kept_ids.insert(pso.as_raw() as usize) {
+            if let Ok(object) = pso.cast::<windows::core::IUnknown>() {
+                deferred.kept.push(object);
+            }
+            deferred.pipelines.push(std::sync::Arc::clone(name));
+        }
+        if deferred.kept_ids.insert(root.as_raw() as usize)
+            && let Ok(object) = root.cast::<windows::core::IUnknown>()
+        {
+            deferred.kept.push(object);
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn kept_for_test(&self, object: &impl Interface) -> bool {
         self.deferred().kept_ids.contains(&(object.as_raw() as usize))
@@ -13702,6 +13734,7 @@ const WIDE_FROM: usize = 4;
 /// over threads, their wall time (us), their jobs (a copy each), the jobs'
 /// summed time, the longest job of each flush summed, and the time the
 /// submitting thread spent in jobs itself.
+#[cfg(feature = "diagnostics")]
 static WIDE_REFRESH: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
 /// A submission's refreshes not done yet, merged per buffer copy into the
@@ -13884,35 +13917,44 @@ impl Batch {
             // The time counted is the time it took, not the threads' sum.
             let started = std::time::Instant::now();
             let before = PREPARING[0].load(Ordering::Relaxed);
-            // Diagnostics ([`WIDE_REFRESH`]): each job's time, the longest,
-            // and the submitting thread's own share.
+            #[cfg(feature = "diagnostics")]
             let me = std::thread::current().id();
+            #[cfg(feature = "diagnostics")]
             let times = std::sync::Arc::new([const { std::sync::atomic::AtomicU64::new(0) }; 3]);
+            #[cfg(feature = "diagnostics")]
             let n = self.refreshes.len() as u64;
             let jobs: Vec<Box<dyn FnOnce() + Send>> = self
                 .refreshes
                 .drain(..)
                 .map(|gathered| {
+                    #[cfg(feature = "diagnostics")]
                     let times = times.clone();
                     Box::new(move || {
+                        #[cfg(feature = "diagnostics")]
                         let at = std::time::Instant::now();
                         Self::update(gathered);
-                        let us = at.elapsed().as_micros() as u64;
-                        times[0].fetch_add(us, Ordering::Relaxed);
-                        times[1].fetch_max(us, Ordering::Relaxed);
-                        if std::thread::current().id() == me {
-                            times[2].fetch_add(us, Ordering::Relaxed);
+                        #[cfg(feature = "diagnostics")]
+                        {
+                            let us = at.elapsed().as_micros() as u64;
+                            times[0].fetch_add(us, Ordering::Relaxed);
+                            times[1].fetch_max(us, Ordering::Relaxed);
+                            if std::thread::current().id() == me {
+                                times[2].fetch_add(us, Ordering::Relaxed);
+                            }
                         }
                     }) as Box<dyn FnOnce() + Send>
                 })
                 .collect();
             crate::shadow::wide_run(jobs);
-            let wall = started.elapsed().as_micros() as u64;
-            for (i, v) in [1, wall, n, times[0].load(Ordering::Relaxed), times[1].load(Ordering::Relaxed), times[2].load(Ordering::Relaxed)]
-                .into_iter()
-                .enumerate()
+            #[cfg(feature = "diagnostics")]
             {
-                WIDE_REFRESH[i].fetch_add(v, Ordering::Relaxed);
+                let wall = started.elapsed().as_micros() as u64;
+                for (i, v) in [1, wall, n, times[0].load(Ordering::Relaxed), times[1].load(Ordering::Relaxed), times[2].load(Ordering::Relaxed)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    WIDE_REFRESH[i].fetch_add(v, Ordering::Relaxed);
+                }
             }
             let summed = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before);
             PREPARING[0].fetch_sub(summed.saturating_sub(started.elapsed().as_micros() as u64), Ordering::Relaxed);
@@ -13951,7 +13993,8 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
         crate::pieces::ours(dst as usize, len, crate::pieces::Ours::TitleCopy);
     }
     // A source in a buffer the GPU owns (`crate::wcheap`): its bytes there
-    // are not the GPU's; counted by reader.
+    // are not the GPU's; counted by reader in diagnostics builds.
+    #[cfg(feature = "diagnostics")]
     if crate::regions::touches_taken(src as usize, len) {
         crate::regions::stale_read(src as usize, len, std::panic::Location::caller());
     }
@@ -14117,7 +14160,7 @@ fn say_flights(flights: &[&Flight], what: &str, noted: usize, error: bool) {
         let _ = (i, noted);
         for (k, &n) in f.order.iter().enumerate() {
             let Some(list) = f.lists.get(n).map(crate::list::Detached::host) else { continue };
-            let pipelines = list.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let pipelines = list.pipelines_snapshot();
             #[cfg(feature = "diagnostics")]
             let notes = list.notes.lock().unwrap_or_else(|e| e.into_inner());
             #[cfg(feature = "diagnostics")]
@@ -14495,7 +14538,7 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
-const BUFFERS: u32 = 2;
+const BUFFERS: u32 = 3;
 
 /// The swap chain's back buffers: [`BUFFERS`], or more where Streamline's
 /// frame generation owns it (`crate::slfg::buffers`).
@@ -14511,6 +14554,9 @@ fn buffers() -> u32 {
 /// window as on the whole screen. Set where the swap chain is made.
 static TEARING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static OVERSIZED_SWAPCHAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whether the swap chain carries `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT`
+/// (plain non-Streamline swap chains).
+static WAITABLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The swap chain's window (its `HWND`), 0 before the swap chain is made.
 static PRESENT_WINDOW: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
@@ -14612,15 +14658,41 @@ pub(crate) fn frames_generated() {
     }
 }
 
+fn build_swap_chain_flags(tearing: bool, waitable: bool) -> DXGI_SWAP_CHAIN_FLAG {
+    let mut flags = if tearing { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 } else { 0 };
+    if waitable {
+        flags |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0;
+    }
+    DXGI_SWAP_CHAIN_FLAG(flags)
+}
+
 /// The swap chain's flags, at its making and at every resize (which must
 /// name them again).
 fn swap_chain_flags() -> DXGI_SWAP_CHAIN_FLAG {
-    if TEARING.load(Ordering::Relaxed) { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) }
+    build_swap_chain_flags(TEARING.load(Ordering::Relaxed), WAITABLE.load(Ordering::Relaxed))
 }
 
 /// The flags of a present at interval 0 ([`TEARING`]).
 pub(crate) fn present_flags() -> DXGI_PRESENT {
     if TEARING.load(Ordering::Relaxed) { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) }
+}
+
+struct WaitableHandle(windows::Win32::Foundation::HANDLE);
+
+// SAFETY: A DXGI frame-latency waitable event handle can be waited on and closed from any thread.
+unsafe impl Send for WaitableHandle {}
+// SAFETY: Read-only waitable HANDLE value.
+unsafe impl Sync for WaitableHandle {}
+
+impl Drop for WaitableHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: owned DXGI waitable handle.
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
 }
 
 struct Presenter {
@@ -14635,6 +14707,7 @@ struct Presenter {
     ahead: Vec<(HostList, u64)>,
     hwnd: HWND,
     meter: Meter,
+    waitable: Option<WaitableHandle>,
 }
 
 /// The profiler's plots (`larp_tracy`), at each present: the frame's
@@ -17304,6 +17377,16 @@ impl Host {
             p.meter.frame(p.hwnd);
             return Some(false);
         }
+        if !streamline
+            && let Some(waitable) = p.waitable.as_ref()
+        {
+            let _zone = larp_tracy::zone!("swap chain: wait for frame latency");
+            // Bounded to 100 ms so device removal or minimize can never hang.
+            // SAFETY: valid waitable handle owned by `p.waitable`.
+            unsafe {
+                let _ = windows::Win32::System::Threading::WaitForSingleObject(waitable.0, 100);
+            }
+        }
         // SAFETY: our swap chain, list and a live source texture.
         unsafe {
             let index = p.swap_chain.GetCurrentBackBufferIndex();
@@ -17510,6 +17593,8 @@ impl Host {
                 !no_tearing && !oversized && asked.is_ok() && tearing.as_bool(),
                 Ordering::Relaxed,
             );
+            let sl_proxy = crate::slfg::swap_chain_factory(&factory);
+            WAITABLE.store(sl_proxy.is_none(), Ordering::Relaxed);
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
@@ -17526,7 +17611,7 @@ impl Host {
             };
             // With Streamline's frame generation: through its factory proxy
             // and on its queue proxy, so the swap chain is its proxy.
-            let proxied = crate::slfg::swap_chain_factory(&factory).map(|(proxy, queue)| {
+            let proxied = sl_proxy.map(|(proxy, queue)| {
                 proxy.CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None).and_then(|s| s.cast::<IDXGISwapChain3>())
             });
             let swap_chain = match proxied {
@@ -17543,6 +17628,13 @@ impl Host {
                 None => factory
                     .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
                     .cast::<IDXGISwapChain3>()?,
+            };
+            let waitable = if WAITABLE.load(Ordering::Relaxed) {
+                let _ = swap_chain.SetMaximumFrameLatency(2);
+                let raw = swap_chain.GetFrameLatencyWaitableObject();
+                (!raw.is_invalid()).then_some(WaitableHandle(raw))
+            } else {
+                None
             };
             crate::hdr::apply_swap_chain(&swap_chain, format);
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
@@ -17600,6 +17692,7 @@ impl Host {
                 ahead: Vec::new(),
                 hwnd,
                 meter: Meter::new(),
+                waitable,
             })
         }
     }
@@ -19533,7 +19626,6 @@ pub(crate) mod pix_test_support {
             prelude: OnceLock::new(),
             behind: OnceLock::new(),
             leases: Mutex::new([None, None, None]),
-            pipelines: Mutex::default(),
             budget: OnceLock::new(),
             card_budget: OnceLock::new(),
             indirect_args: Mutex::default(),
@@ -19693,5 +19785,32 @@ mod fault_address_tests {
         assert!(fault_in(raw, source).ends_with("below its source)"));
         let va = sign_extended_fault(raw).unwrap_or(raw);
         assert_eq!(fault_in(va, source), " (fault at source +0x40000)");
+    }
+}
+
+#[cfg(test)]
+mod swap_chain_tests {
+    use super::*;
+
+    #[test]
+    fn default_swap_chain_uses_triple_buffering() {
+        assert!(buffers() >= 3);
+    }
+
+    #[test]
+    fn swap_chain_flags_combine_tearing_and_waitable() {
+        assert_eq!(build_swap_chain_flags(false, false), DXGI_SWAP_CHAIN_FLAG(0));
+        assert_eq!(build_swap_chain_flags(true, false), DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING);
+        assert_eq!(
+            build_swap_chain_flags(false, true),
+            DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT
+        );
+        assert_eq!(
+            build_swap_chain_flags(true, true),
+            DXGI_SWAP_CHAIN_FLAG(
+                DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0
+                    | DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0
+            )
+        );
     }
 }

@@ -397,13 +397,10 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                 }
             }
             Some(&Item::Start(i)) if super::extra::STARTS[i].key == "graphics_preset" => {
-                if act & CONFIRM != 0 {
-                    super::extra::toggle_performance_preset(s);
-                } else if act & RIGHT != 0 {
-                    super::extra::apply_performance_preset(s);
-                } else if act & (RESET | LEFT) != 0 {
-                    super::extra::restore_performance_preset(s);
-                }
+                let n = super::extra::STARTS[i].values.len();
+                let now = super::extra::current(s, i);
+                let to = if act & RESET != 0 { 0 } else if back { (now + n - 1) % n } else { (now + 1) % n };
+                super::extra::apply_graphics_preset(s, to);
             }
             Some(&Item::Start(i)) if super::extra::fixed(i) => {
                 s.menu.note = Some(t("look.start.fixed").to_owned());

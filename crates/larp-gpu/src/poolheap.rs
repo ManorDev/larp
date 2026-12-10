@@ -405,6 +405,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             return Err(Why::NoHeap);
         };
         crate::hostmem::heap(crate::hostmem::Pool::AliasPool, &heap);
+        crate::residency::set_heap(&host.device, &heap, heap_priority(one_heap, n));
         crate::host::name(&heap, || format!("the alias pool {:#x}+{:#x}, heap {n}", range.0, range.1 - range.0));
         held += desc.SizeInBytes;
         heaps.push(heap);
@@ -487,4 +488,31 @@ pub(crate) fn report() {
         c[BUSY],
         c[NO_HEAP],
     );
+}
+
+/// WDDM residency priority for alias pool heap `index`.
+///
+/// Tier 2 (`one_heap == true`) packs RT/DS + textures + buffers together -> `Critical`.
+/// Tier 1 (`one_heap == false`) puts RT/DS in heap 0 (`Critical`), non-RT/DS textures
+/// in heap 1 (`Elevated`), and buffers in heap 2 (`Elevated`).
+fn heap_priority(one_heap: bool, index: usize) -> crate::residency::Priority {
+    if one_heap || index == 0 {
+        crate::residency::Priority::Critical
+    } else {
+        crate::residency::Priority::Elevated
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::heap_priority;
+    use crate::residency::Priority;
+
+    #[test]
+    fn alias_pool_heap_priorities_match_tier_layout() {
+        assert_eq!(heap_priority(true, 0), Priority::Critical);
+        assert_eq!(heap_priority(false, 0), Priority::Critical);
+        assert_eq!(heap_priority(false, 1), Priority::Elevated);
+        assert_eq!(heap_priority(false, 2), Priority::Elevated);
+    }
 }

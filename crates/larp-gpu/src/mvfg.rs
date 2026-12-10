@@ -561,21 +561,26 @@ impl Context {
                 }
                 dispatch(RESOLVE, table, &c, f.size);
             }
-            // This frame becomes the frame before.
-            let copy = |from: &ID3D12Resource, to: &ID3D12Resource| {
-                list.ResourceBarrier(&[
-                    transition(from, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE),
-                    transition(to, HISTORY_REST, D3D12_RESOURCE_STATE_COPY_DEST),
-                ]);
-                list.CopyResource(to, from);
-                list.ResourceBarrier(&[
-                    transition(from, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-                    transition(to, D3D12_RESOURCE_STATE_COPY_DEST, HISTORY_REST),
-                ]);
-            };
-            copy(f.picture, &history.picture);
-            copy(f.depth, &depth_a);
-            copy(f.vectors, &vectors_a);
+            // This frame becomes the frame before: batch pre- and post-copy transitions into 2 calls.
+            list.ResourceBarrier(&[
+                transition(f.picture, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                transition(&history.picture, HISTORY_REST, D3D12_RESOURCE_STATE_COPY_DEST),
+                transition(f.depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                transition(&depth_a, HISTORY_REST, D3D12_RESOURCE_STATE_COPY_DEST),
+                transition(f.vectors, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                transition(&vectors_a, HISTORY_REST, D3D12_RESOURCE_STATE_COPY_DEST),
+            ]);
+            list.CopyResource(&history.picture, f.picture);
+            list.CopyResource(&depth_a, f.depth);
+            list.CopyResource(&vectors_a, f.vectors);
+            list.ResourceBarrier(&[
+                transition(f.picture, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                transition(&history.picture, D3D12_RESOURCE_STATE_COPY_DEST, HISTORY_REST),
+                transition(f.depth, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                transition(&depth_a, D3D12_RESOURCE_STATE_COPY_DEST, HISTORY_REST),
+                transition(f.vectors, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                transition(&vectors_a, D3D12_RESOURCE_STATE_COPY_DEST, HISTORY_REST),
+            ]);
         }
         history.render = f.render;
         history.vectors_scale = f.vectors_scale;

@@ -38,6 +38,7 @@ pub(crate) struct GraphicsState {
     pub(crate) targets: D3D12_RT_FORMAT_ARRAY,
     depth_format: DXGI_FORMAT,
     samples: DXGI_SAMPLE_DESC,
+    described: std::sync::OnceLock<String>,
 }
 
 // SAFETY: `inputs`'s `SemanticName` pointers reference the `CString` heap buffers owned by
@@ -98,6 +99,7 @@ impl Default for GraphicsState {
                 Count: 1,
                 Quality: 0,
             },
+            described: std::sync::OnceLock::new(),
         }
     }
 }
@@ -177,6 +179,7 @@ impl GraphicsState {
     /// # Safety
     /// `at` points at a whole subobject of type `kind`.
     pub(crate) unsafe fn read(&mut self, kind: u32, at: *const u8) -> bool {
+        self.described.take();
         // SAFETY: the caller passes a whole subobject.
         unsafe {
             let data = at.add(4);
@@ -262,6 +265,7 @@ impl GraphicsState {
         names: Vec<CString>,
         fields: impl IntoIterator<Item = [u32; 6]>,
     ) {
+        self.described.take();
         self.names = names;
         self.inputs = self
             .names
@@ -282,6 +286,14 @@ impl GraphicsState {
     /// Everything the state holds, as text: part of a pipeline's name in
     /// its blob on disk and of the key a title pipeline has across runs.
     pub(crate) fn describe(&self) -> String {
+        self.describe_str().to_owned()
+    }
+
+    pub(crate) fn describe_str(&self) -> &str {
+        self.described.get_or_init(|| self.describe_uncached())
+    }
+
+    fn describe_uncached(&self) -> String {
         let inputs: Vec<String> = self
             .inputs
             .iter()
@@ -397,6 +409,8 @@ pub(crate) struct Stage {
     pub(crate) quad: bool,
     /// What a bind reads of the stage's program ([`Plan`]).
     pub(crate) plan: Plan,
+    pub(crate) walks_bound_warned: std::sync::atomic::AtomicBool,
+    pub(crate) walks_unbuilt_warned: std::sync::atomic::AtomicBool,
 }
 
 /// What a bind of a stage reads of its program alone, laid out once when
@@ -569,7 +583,7 @@ pub(crate) struct HostPipeline {
     /// as the title gives them, three vertices a rectangle.
     pub(crate) rects: bool,
     /// Its shaders, for reports of slow submissions.
-    pub(crate) name: String,
+    pub(crate) name: std::sync::Arc<str>,
     /// Its depth, stencil, cull and blend state in short, for the frame
     /// listing (empty for compute).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
@@ -720,6 +734,8 @@ impl HostPipeline {
                 heap_structures: crate::shader_replace::heap_structures(&shader.hash),
                 quad,
                 plan: Plan::of(translated),
+                walks_bound_warned: std::sync::atomic::AtomicBool::new(false),
+                walks_unbuilt_warned: std::sync::atomic::AtomicBool::new(false),
             };
             let dwords = t.user_data_dwords();
             if dwords > 0 {
@@ -890,7 +906,7 @@ impl HostPipeline {
                 pso,
                 root,
                 stages: bound,
-                name: format!("{shaders:?}"),
+                name: format!("{shaders:?}").into(),
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
@@ -922,7 +938,11 @@ impl HostPipeline {
         };
         // The variant's sample mask: all enabled, the quad mask in its place.
         let sample_mask = if quad { u32::MAX } else { g.sample_mask };
-        let state = if quad { format!("{} quad mask", g.describe()) } else { g.describe() };
+        let state = if quad {
+            std::borrow::Cow::Owned(format!("{} quad mask", g.describe_str()))
+        } else {
+            std::borrow::Cow::Borrowed(g.describe_str())
+        };
         if mesh.is_some() {
             // "triangles": the stream names its topology (`mesh_pipeline`).
             let name = super::blobs::name("mesh triangles", &root_blob, &[dxil(0), dxil(1)], &state);
@@ -947,7 +967,7 @@ impl HostPipeline {
                 pso,
                 root,
                 stages: bound,
-                name: format!("{shaders:?}"),
+                name: format!("{shaders:?}").into(),
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
@@ -1074,7 +1094,7 @@ impl HostPipeline {
             pso,
             root,
             stages: bound,
-            name: format!("{shaders:?}"),
+            name: format!("{shaders:?}").into(),
             slots: g.slots(),
             inputs: g.elements(),
             rects: rect_gs.is_some(),
@@ -1082,6 +1102,7 @@ impl HostPipeline {
             sample_mask: g.sample_mask,
             quad_stage: quad_stage.is_some(),
             card_name: std::sync::OnceLock::new(),
+            #[cfg(feature = "diagnostics")]
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
@@ -1110,6 +1131,8 @@ impl HostPipeline {
                     b.RenderTargetWriteMask
                 )
             },
+            #[cfg(not(feature = "diagnostics"))]
+            state: String::new(),
         })
     }
 }
@@ -1353,12 +1376,84 @@ fn code_slice(t: Option<&Translated>) -> &[u8] {
     t.map_or(&[], |t| &t.host.dxil[..])
 }
 
+fn root_signature_key(
+    params: &[D3D12_ROOT_PARAMETER1],
+    samplers: &[D3D12_STATIC_SAMPLER_DESC],
+    compute: bool,
+) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(&[u8::from(compute)]);
+    h.update(&(params.len() as u32).to_le_bytes());
+    for p in params {
+        h.update(&p.ParameterType.0.to_le_bytes());
+        h.update(&p.ShaderVisibility.0.to_le_bytes());
+        // SAFETY: `p.ParameterType` selects the active union variant.
+        unsafe {
+            match p.ParameterType {
+                D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => {
+                    let c = p.Anonymous.Constants;
+                    h.update(&c.ShaderRegister.to_le_bytes());
+                    h.update(&c.RegisterSpace.to_le_bytes());
+                    h.update(&c.Num32BitValues.to_le_bytes());
+                }
+                D3D12_ROOT_PARAMETER_TYPE_CBV
+                | D3D12_ROOT_PARAMETER_TYPE_SRV
+                | D3D12_ROOT_PARAMETER_TYPE_UAV => {
+                    let d = p.Anonymous.Descriptor;
+                    h.update(&d.ShaderRegister.to_le_bytes());
+                    h.update(&d.RegisterSpace.to_le_bytes());
+                    h.update(&d.Flags.0.to_le_bytes());
+                }
+                D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => {
+                    let t = p.Anonymous.DescriptorTable;
+                    h.update(&t.NumDescriptorRanges.to_le_bytes());
+                    if t.NumDescriptorRanges > 0 && !t.pDescriptorRanges.is_null() {
+                        let ranges = std::slice::from_raw_parts(
+                            t.pDescriptorRanges,
+                            t.NumDescriptorRanges as usize,
+                        );
+                        for r in ranges {
+                            h.update(&r.RangeType.0.to_le_bytes());
+                            h.update(&r.NumDescriptors.to_le_bytes());
+                            h.update(&r.BaseShaderRegister.to_le_bytes());
+                            h.update(&r.RegisterSpace.to_le_bytes());
+                            h.update(&r.Flags.0.to_le_bytes());
+                            h.update(&r.OffsetInDescriptorsFromTableStart.to_le_bytes());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    h.update(&(samplers.len() as u32).to_le_bytes());
+    // SAFETY: `D3D12_STATIC_SAMPLER_DESC` is a POD struct with no pointers.
+    let sampler_bytes = unsafe {
+        std::slice::from_raw_parts(samplers.as_ptr().cast::<u8>(), std::mem::size_of_val(samplers))
+    };
+    h.update(sampler_bytes);
+    *h.finalize().as_bytes()
+}
+
 fn root_signature(
     device: &ID3D12Device,
     params: &[D3D12_ROOT_PARAMETER1],
     samplers: &[D3D12_STATIC_SAMPLER_DESC],
     compute: bool,
 ) -> windows::core::Result<(ID3D12RootSignature, Vec<u8>)> {
+    use windows::core::Interface;
+    type PreRoots = HashMap<usize, HashMap<[u8; 32], (SharedRoot, Vec<u8>)>>;
+    static PRE_ROOTS: LazyLock<RwLock<PreRoots>> = LazyLock::new(Default::default);
+    let raw = device.as_raw() as usize;
+    let key = root_signature_key(params, samplers, compute);
+    if let Some((root, bytes)) = PRE_ROOTS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&raw)
+        .and_then(|m| m.get(&key))
+    {
+        return Ok((root.0.clone(), bytes.clone()));
+    }
     let input = if compute {
         D3D12_ROOT_SIGNATURE_FLAG_NONE
     } else {
@@ -1396,7 +1491,16 @@ fn root_signature(
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        Ok((cached_root(device, bytes)?, bytes.to_vec()))
+        let root = cached_root(device, bytes)?;
+        let bytes_vec = bytes.to_vec();
+        PRE_ROOTS
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(raw)
+            .or_default()
+            .entry(key)
+            .or_insert_with(|| (SharedRoot(root.clone()), bytes_vec.clone()));
+        Ok((root, bytes_vec))
     }
 }
 

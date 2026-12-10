@@ -297,8 +297,13 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
         let pool = &mut pools[kind];
         let Some(Some(h)) = pool.heaps.get_mut(heap) else { return };
         h.free.give_back(at, len);
+        let pressure = if kind == Kind::Card as usize {
+            crate::cardmem::last_figures().is_some_and(|f| f.used > f.target())
+        } else {
+            !crate::host::host_ram_ok()
+        };
         let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
-        if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() {
+        if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && (pressure || other_empty()) {
             pool.heaps[heap].take()
         } else {
             None

@@ -114,6 +114,24 @@ fn next_tick(kind: u32) -> (u64, Duration, Duration) {
         interval,
     )
 }
+/// Spin-loop tail for [`sleep_precise`] so frame tick waits land with sub-ms precision.
+const SPIN_TAIL: Duration = Duration::from_micros(1_500);
+
+fn sleep_precise(duration: Duration) {
+    if duration.is_zero() {
+        return;
+    }
+    let deadline = Instant::now() + duration;
+    if let Some(coarse) = duration.checked_sub(SPIN_TAIL)
+        && !coarse.is_zero()
+    {
+        std::thread::sleep(coarse);
+    }
+    while Instant::now() < deadline {
+        std::hint::spin_loop();
+    }
+}
+
 /// Device method: blocks until the next tick (or the time-out); an origin
 /// wait then hands out the new frame's token. Other events keep the token
 /// the title passes. Ticks are absolute (start plus whole intervals), so
@@ -151,7 +169,7 @@ pub(crate) extern "system" fn wait(
         std::thread::sleep(limit);
         TIMEOUT
     } else {
-        std::thread::sleep(wait);
+        sleep_precise(wait);
         last(kind).fetch_max(tick, Ordering::Relaxed);
         S_OK
     };
@@ -202,4 +220,24 @@ pub(crate) extern "system" fn statistics(
         unsafe { count.write(0) };
     }
     S_OK
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Duration, Instant, sleep_precise};
+
+    #[test]
+    fn sleep_precise_zero_returns_immediately() {
+        let start = Instant::now();
+        sleep_precise(Duration::ZERO);
+        assert!(start.elapsed() < Duration::from_millis(2));
+    }
+
+    #[test]
+    fn sleep_precise_reaches_deadline() {
+        let target = Duration::from_millis(2);
+        let start = Instant::now();
+        sleep_precise(target);
+        assert!(start.elapsed() >= target);
+    }
 }

@@ -428,9 +428,14 @@ fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> 
 /// [`Translated`] of `host` and the console programs of its container.
 fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::NativeProgram>) -> Translated {
     use larp_shader::HwStage;
-    let stores = programs.is_empty() || programs.iter().any(stores);
-    let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
-    let stores_images = programs.is_empty() || programs.iter().any(stores_images);
+    let (stores, stores_by_address, stores_images) = if programs.is_empty() {
+        (true, true, true)
+    } else {
+        programs.iter().fold((false, false, false), |(s, a, i), p| {
+            let (ps, pa, pi) = store_flags(p);
+            (s | ps, a | pa, i | pi)
+        })
+    };
     let threads = programs.iter().find_map(|p| match p.io {
         larp_shader::native::StageIo::Cs(cs) => Some(cs.threads),
         _ => None,
@@ -480,38 +485,55 @@ pub(crate) fn is_builder(this: This) -> bool {
 /// (image instructions) and to the program's own scratch memory do not
 /// count: neither reaches a buffer's host copy. After upstream #413,
 /// which leaves scalar-memory stores out and counts image stores.
-fn stores(program: &larp_shader::NativeProgram) -> bool {
+/// Decodes `program.code` once and returns `(stores_buffers, stores_by_address, stores_images)`.
+fn store_flags(program: &larp_shader::NativeProgram) -> (bool, bool, bool) {
     use larp_shader::gfx10::{Encoding, decode};
     let Ok(code) = decode(&program.code) else {
-        return true;
+        return (true, true, true);
     };
-    code.iter().any(|i| {
+    let mut buffers = false;
+    let mut by_address = false;
+    let mut images = false;
+    for i in &code {
         let name = i.name();
         match i.encoding {
-            Encoding::Mubuf
-            | Encoding::Mtbuf
-            | Encoding::Smem
-            | Encoding::Flat
-            | Encoding::Global => name.is_none_or(|n| {
-                (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
-            }),
-            Encoding::Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
-            _ => false,
+            Encoding::Mubuf | Encoding::Mtbuf => {
+                if name.is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")) {
+                    buffers = true;
+                }
+            }
+            Encoding::Smem | Encoding::Flat | Encoding::Global => {
+                if name.is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")) {
+                    buffers = true;
+                    by_address = true;
+                }
+            }
+            Encoding::Sop1 => {
+                if name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")) {
+                    buffers = true;
+                    by_address = true;
+                }
+            }
+            Encoding::Mimg => {
+                if name.is_none_or(|n| n.contains("store") || n.contains("atomic")) {
+                    images = true;
+                }
+            }
+            _ => {}
         }
-    })
+        if buffers && by_address && images {
+            break;
+        }
+    }
+    (buffers, by_address, images)
 }
 
 /// Whether a console program can store to a texture through unordered
 /// access: an image store or atomic, or code that does not decode. With
 /// [`stores`] these are all of a program's unordered-access writes.
+#[cfg(test)]
 fn stores_images(program: &larp_shader::NativeProgram) -> bool {
-    use larp_shader::gfx10::{Encoding, decode};
-    let Ok(code) = decode(&program.code) else {
-        return true;
-    };
-    code.iter().any(|i| {
-        matches!(i.encoding, Encoding::Mimg) && i.name().is_none_or(|n| n.contains("store") || n.contains("atomic"))
-    })
+    store_flags(program).2
 }
 
 /// Whether a console program can store through a raw address (title
@@ -519,21 +541,9 @@ fn stores_images(program: &larp_shader::NativeProgram) -> bool {
 /// or atomic, or code that is not all known. A program that reads by
 /// address and stores only through its views writes no copy of title
 /// memory by address.
+#[cfg(test)]
 fn stores_by_address(program: &larp_shader::NativeProgram) -> bool {
-    use larp_shader::gfx10::{Encoding, decode};
-    let Ok(code) = decode(&program.code) else {
-        return true;
-    };
-    code.iter().any(|i| {
-        let name = i.name();
-        match i.encoding {
-            Encoding::Smem | Encoding::Flat | Encoding::Global => {
-                name.is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch"))
-            }
-            Encoding::Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
-            _ => false,
-        }
-    })
+    store_flags(program).1
 }
 
 #[repr(C)]

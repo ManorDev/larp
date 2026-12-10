@@ -1952,13 +1952,15 @@ pub(crate) fn counters() -> Option<u64> {
 }
 
 /// A listed program bound with its walks (its translation without queries).
-pub(crate) fn walks_bound(hash: &str) {
+pub(crate) fn walks_bound(hash: &str, warned: &std::sync::atomic::AtomicBool) {
     count(hash, P_WALKS_BOUND);
-    static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
-    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-    if !said.iter().any(|h| h == hash) {
-        said.push(hash.to_owned());
-        tracing::warn!(hash, "host ray tracing: a program with query sites runs with its walks (its translation says why)");
+    if !warned.swap(true, Ordering::Relaxed) {
+        static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        if !said.iter().any(|h| h == hash) {
+            said.push(hash.to_owned());
+            tracing::warn!(hash, "host ray tracing: a program with query sites runs with its walks (its translation says why)");
+        }
     }
 }
 
@@ -1967,8 +1969,8 @@ pub(crate) fn walks_bound(hash: &str) {
 /// nor replaced, whose walks read title memory where nothing
 /// builds a structure. The first of each program is said once; diagnostics builds count the
 /// dispatches by program for the report.
-pub(crate) fn walks_unbuilt(hash: &str) {
-    {
+pub(crate) fn walks_unbuilt(hash: &str, warned: &std::sync::atomic::AtomicBool) {
+    if !warned.swap(true, Ordering::Relaxed) {
         static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
         if !said.iter().any(|h| h == hash) {
@@ -3432,7 +3434,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     }
     // SAFETY: an open list; the post-build buffer is new, in the common state.
     unsafe { l4.ResourceBarrier(&before) };
-    l.used_pipeline("[layer: host ray-tracing builds]");
+    l.note_pipeline("[layer: host ray-tracing builds]");
     // The copies of the positions, from what the builds read.
     if !writes.is_empty() {
         write_copies(&ready.copies, l, &jobs, &writes);
@@ -3624,7 +3626,7 @@ fn instance_array(job: &Job) -> Option<Arc<Range>> {
 /// one dispatch a geometry, from the geometry descriptions as the build takes them (the
 /// decoded indices and positions in place of the console's formats).
 fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, Arc<Range>)]) {
-    l.used_pipeline("[layer: position copies]");
+    l.note_pipeline("[layer: position copies]");
     crate::cardzones::own(l, "layer: position copies for the builds");
     copies.triangles.bind(l);
     let align = |a: u64| (a & !15, (a & 15) as u32);

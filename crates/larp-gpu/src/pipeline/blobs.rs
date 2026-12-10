@@ -40,11 +40,11 @@
 //! - The list of the title's creations (`created`) is appended to by the
 //!   writer (at most every 20 s, from the sweep), and at the end.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{Sender, channel};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -106,6 +106,10 @@ struct Store {
     /// for the run's store, given outright by tests so that none of them
     /// depends on `LARP_PIPELINE_BLOBS_MEMORY_MB` in the environment.
     retained_cap: u64,
+    /// Per-bucket (`00..ff`) directory creation cache so `write` avoids ~100k `create_dir_all` syscalls.
+    dirs_created: Arc<[AtomicBool; 256]>,
+    /// In-memory index of blobs present on disk, avoiding ~100k `stat` syscalls in `on_disk()`.
+    disk_index: Arc<RwLock<HashSet<String>>>,
 }
 
 /// The blobs retained in process with no folder for them ([`retain`]):
@@ -174,17 +178,63 @@ impl Store {
             Scope::Wine { pix: false, vkd3d: Some(host) } => Some(root.join(format!("blobs-{host}"))),
             Scope::Wine { pix: false, vkd3d: None } => Some(root.join("blobs")),
         };
-        Self { entries, pending: Arc::default(), retained: Mutex::default(), retained_cap }
+        let dirs_created = Arc::new([const { AtomicBool::new(false) }; 256]);
+        let disk_index = Arc::new(RwLock::new(
+            entries
+                .as_deref()
+                .map(|dir| scan_disk_index(dir, &dirs_created))
+                .unwrap_or_default(),
+        ));
+        Self {
+            entries,
+            pending: Arc::default(),
+            retained: Mutex::default(),
+            retained_cap,
+            dirs_created,
+            disk_index,
+        }
     }
 
     fn on_disk(&self, name: &str) -> bool {
         if self.pending.lock().unwrap_or_else(|e| e.into_inner()).contains_key(name) {
             return true;
         }
-        self.entries.as_ref().is_some_and(|dir| {
-            std::fs::metadata(path_of(dir, name)).is_ok_and(|m| m.is_file() && m.len() > HEADER as u64)
-        })
+        self.disk_index.read().unwrap_or_else(|e| e.into_inner()).contains(name)
     }
+}
+
+fn scan_disk_index(dir: &Path, dirs_created: &[AtomicBool; 256]) -> HashSet<String> {
+    let mut found = HashSet::new();
+    let Ok(buckets) = std::fs::read_dir(dir) else {
+        return found;
+    };
+    for bucket in buckets.flatten() {
+        let path = bucket.path();
+        let Some(prefix) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if prefix.len() != 2 {
+            continue;
+        }
+        if let Some(idx) = bucket_index(prefix) {
+            dirs_created[idx].store(true, Relaxed);
+        }
+        let Ok(entries) = std::fs::read_dir(&path) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Some(rest) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if rest.ends_with(".tmp") {
+                continue;
+            }
+            if entry.metadata().is_ok_and(|m| m.is_file() && m.len() > HEADER as u64) {
+                found.insert(format!("{prefix}{rest}"));
+            }
+        }
+    }
+    found
 }
 
 fn store() -> Option<&'static Store> {
@@ -447,6 +497,95 @@ fn path_of(dir: &Path, name: &str) -> PathBuf {
 /// the first 16 bytes of its blake3 hash; the blob follows.
 const TAG: &[u8; 8] = b"VICBLOB1";
 const HEADER: usize = 8 + 8 + 16;
+
+/// Byte budget for queued blobs awaiting disk write (`256 MiB`).
+const QUEUE_BUDGET: u64 = 256 << 20;
+
+static QUEUE_BYTES: (Mutex<u64>, Condvar) = (Mutex::new(0), Condvar::new());
+
+/// Limits concurrent cold `Create*PipelineState(None)` driver compiles on background
+/// warmup threads to [`super::make::compile_cap()`] so CPU-bound shader translation and
+/// warm blob loads can use full core concurrency without exhausting 16 GB RAM.
+struct CompileGate {
+    in_flight: Mutex<usize>,
+    released: Condvar,
+    limit: usize,
+}
+
+struct CompilePermit<'a> {
+    gate: &'a CompileGate,
+}
+
+fn dynamic_compile_limit(base_limit: usize) -> usize {
+    if base_limit <= 6 {
+        match super::make::commit_headroom_gib() {
+            Some(gb) if gb >= 8 => 6,
+            Some(gb) if gb >= 4 => base_limit,
+            Some(_) => 2,
+            None => base_limit,
+        }
+    } else {
+        base_limit
+    }
+}
+
+impl CompileGate {
+    fn new(limit: usize) -> Self {
+        Self {
+            in_flight: Mutex::new(0),
+            released: Condvar::new(),
+            limit: limit.max(1),
+        }
+    }
+
+    fn acquire(&self) -> CompilePermit<'_> {
+        let mut count = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        while *count >= dynamic_compile_limit(self.limit) {
+            count = self.released.wait(count).unwrap_or_else(|e| e.into_inner());
+        }
+        *count += 1;
+        CompilePermit { gate: self }
+    }
+}
+
+impl Drop for CompilePermit<'_> {
+    fn drop(&mut self) {
+        let mut count = self.gate.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        *count = count.saturating_sub(1);
+        self.gate.released.notify_one();
+    }
+}
+
+fn acquire_compile_permit() -> CompilePermit<'static> {
+    static GATE: OnceLock<CompileGate> = OnceLock::new();
+    GATE.get_or_init(|| CompileGate::new(super::make::compile_cap())).acquire()
+}
+
+fn bucket_index(name: &str) -> Option<usize> {
+    let bytes = name.as_bytes();
+    if bytes.len() < 2 {
+        return None;
+    }
+    let hex = |b: u8| match b {
+        b'0'..=b'9' => Some((b - b'0') as usize),
+        b'a'..=b'f' => Some((b - b'a' + 10) as usize),
+        b'A'..=b'F' => Some((b - b'A' + 10) as usize),
+        _ => None,
+    };
+    Some((hex(bytes[0])? << 4) | hex(bytes[1])?)
+}
+
+fn ensure_bucket_dir(parent: &Path, dirs_created: &[AtomicBool; 256], name: &str) -> std::io::Result<()> {
+    if let Some(idx) = bucket_index(name) {
+        if dirs_created[idx].load(Relaxed) {
+            return Ok(());
+        }
+        std::fs::create_dir_all(parent)?;
+        dirs_created[idx].store(true, Relaxed);
+        return Ok(());
+    }
+    std::fs::create_dir_all(parent)
+}
 
 fn header(blob: &[u8]) -> [u8; HEADER] {
     let mut header = [0u8; HEADER];
@@ -753,6 +892,7 @@ fn pipeline_in<T>(
     };
     let created = Instant::now();
     let pso = {
+        let _permit = (!IN_PLAY_NOW.with(std::cell::Cell::get)).then(acquire_compile_permit);
         let _call = call("make", name);
         create(None)?
     };
@@ -803,7 +943,16 @@ fn cached_blob(pso: &ID3D12PipelineState) -> windows::core::Result<Arc<[u8]>> {
 enum Job {
     /// An entry: written unless one is there already, or over it
     /// (`replace`: the one there was refused or damaged).
-    Entry { dir: PathBuf, pending: Arc<Pending>, name: String, blob: Arc<[u8]>, replace: bool },
+    Entry {
+        dir: PathBuf,
+        dirs_created: Arc<[AtomicBool; 256]>,
+        disk_index: Arc<RwLock<HashSet<String>>>,
+        pending: Arc<Pending>,
+        name: String,
+        header: [u8; HEADER],
+        blob: Arc<[u8]>,
+        replace: bool,
+    },
     /// The list of the title's creations, and the counts' line after it.
     Created,
 }
@@ -811,24 +960,55 @@ enum Job {
 /// Publishes the blob for this process and, when scoped, for later runs;
 /// with no folder for them, retained in process within a cap ([`retain`]).
 fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
-    let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(dir) = &store.entries else {
-        let mut retained = store.retained.lock().unwrap_or_else(|e| e.into_inner());
-        retain(&mut pending, &mut retained, name, blob, store.retained_cap);
-        return;
+    let dir = {
+        let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(dir) = &store.entries else {
+            let mut retained = store.retained.lock().unwrap_or_else(|e| e.into_inner());
+            retain(&mut pending, &mut retained, name, blob, store.retained_cap);
+            return;
+        };
+        dir.clone()
     };
-    pending.insert(name.to_owned(), blob.clone());
+    let blob_len = blob.len() as u64;
+    if !IN_PLAY_NOW.with(std::cell::Cell::get) {
+        let (lock, space) = &QUEUE_BYTES;
+        let mut queued = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while *queued >= QUEUE_BUDGET && *queued > 0 {
+            queued = space.wait(queued).unwrap_or_else(|e| e.into_inner());
+        }
+        *queued += blob_len;
+    } else {
+        *QUEUE_BYTES.0.lock().unwrap_or_else(|e| e.into_inner()) += blob_len;
+    }
+    // Precompute BLAKE3 header on the worker thread so writer threads only do disk I/O.
+    let hdr = header(&blob);
+    {
+        let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
+        pending.insert(name.to_owned(), blob.clone());
+    }
     COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
     if !send(Job::Entry {
-        dir: dir.clone(),
+        dir,
+        dirs_created: store.dirs_created.clone(),
+        disk_index: store.disk_index.clone(),
         pending: store.pending.clone(),
         name: name.to_owned(),
+        header: hdr,
         blob,
         replace,
     }) {
+        let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
         pending.remove(name);
         COUNTS.queue.fetch_sub(1, Relaxed);
+        release_queue_bytes(blob_len);
     }
+}
+
+fn release_queue_bytes(bytes: u64) {
+    let (lock, space) = &QUEUE_BYTES;
+    let mut queued = lock.lock().unwrap_or_else(|e| e.into_inner());
+    *queued = queued.saturating_sub(bytes);
+    space.notify_all();
 }
 
 /// The entries given to the writer and not written yet.
@@ -849,39 +1029,55 @@ fn forget(pending: &Pending, name: &str, blob: &Arc<[u8]>) {
         pending.remove(name);
     }
     COUNTS.queue.fetch_sub(1, Relaxed);
+    release_queue_bytes(blob.len() as u64);
 }
 
-/// Sends `job` to the writer, started on first use; whether it went.
+/// Sends `job` to the writer pool, started on first use; whether it went.
 fn send(job: Job) -> bool {
     static WRITER: OnceLock<Option<Mutex<Sender<Job>>>> = OnceLock::new();
     let writer = WRITER.get_or_init(|| {
         let (sender, jobs) = channel::<Job>();
-        let spawned = std::thread::Builder::new().name("larp-pipeline-blobs".into()).spawn(move || {
-            // Below the title's threads and ours that it waits for.
-            // SAFETY: a plain call on our own thread.
-            unsafe {
-                use windows::Win32::System::Threading::*;
-                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-            }
-            for job in jobs {
-                match job {
-                    Job::Entry { dir, pending, name, blob, replace } => {
-                        write(&dir, &name, &blob, replace);
-                        forget(&pending, &name, &blob);
+        let jobs = Arc::new(Mutex::new(jobs));
+        let mut any_spawned = false;
+        for idx in 0..2 {
+            let rx = Arc::clone(&jobs);
+            let spawned = std::thread::Builder::new()
+                .name(format!("larp-pipeline-blobs-{idx}"))
+                .spawn(move || {
+                    // Below the title's threads and ours that it waits for.
+                    // SAFETY: a plain call on our own thread.
+                    unsafe {
+                        use windows::Win32::System::Threading::*;
+                        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
                     }
-                    Job::Created => {
-                        save_created();
-                        say("a save of the list");
+                    loop {
+                        let job = {
+                            let guard = rx.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.recv()
+                        };
+                        let Ok(job) = job else { break };
+                        match job {
+                            Job::Entry { dir, dirs_created, disk_index, pending, name, header, blob, replace } => {
+                                write_with_header(&dir, &dirs_created, Some(&disk_index), &name, &header, &blob, replace);
+                                forget(&pending, &name, &blob);
+                            }
+                            Job::Created => {
+                                save_created();
+                                let _ = super::manifest::flush();
+                                say("a save of the list");
+                            }
+                        }
                     }
-                }
+                });
+            if spawned.is_ok() {
+                any_spawned = true;
             }
-        });
-        match spawned {
-            Ok(_) => Some(Mutex::new(sender)),
-            Err(e) => {
-                tracing::warn!(error = %e, "pipeline blobs: no thread to write them, pipelines are not kept");
-                None
-            }
+        }
+        if any_spawned {
+            Some(Mutex::new(sender))
+        } else {
+            tracing::warn!("pipeline blobs: no thread to write them, pipelines are not kept");
+            None
         }
     });
     writer
@@ -889,23 +1085,37 @@ fn send(job: Job) -> bool {
         .is_some_and(|sender| sender.lock().unwrap_or_else(|e| e.into_inner()).send(job).is_ok())
 }
 
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
 /// Writes the entry named `name` (the writer's thread): to a temporary
 /// name beside it, renamed over it when whole.
-fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
+fn write_with_header(
+    dir: &Path,
+    dirs_created: &[AtomicBool; 256],
+    disk_index: Option<&RwLock<HashSet<String>>>,
+    name: &str,
+    hdr: &[u8; HEADER],
+    blob: &[u8],
+    replace: bool,
+) {
     let _zone = larp_tracy::zone!("pipeline blob: write");
     let path = path_of(dir, name);
     if !replace && path.is_file() {
+        if let Some(index) = disk_index {
+            index.write().unwrap_or_else(|e| e.into_inner()).insert(name.to_owned());
+        }
         return;
     }
     let began = Instant::now();
-    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    let seq = TMP_SEQ.fetch_add(1, Relaxed);
+    let tmp = path.with_extension(format!("{}.{seq}.tmp", std::process::id()));
     let written = path
         .parent()
-        .map_or(Ok(()), std::fs::create_dir_all)
+        .map_or(Ok(()), |parent| ensure_bucket_dir(parent, dirs_created, name))
         .and_then(|()| {
             use std::io::Write;
             let mut file = std::fs::File::create(&tmp)?;
-            file.write_all(&header(blob))?;
+            file.write_all(hdr)?;
             file.write_all(blob)
         })
         .and_then(|()| std::fs::rename(&tmp, &path));
@@ -914,6 +1124,9 @@ fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
         Ok(()) => {
             COUNTS.written.fetch_add(1, Relaxed);
             COUNTS.written_bytes.fetch_add((HEADER + blob.len()) as u64, Relaxed);
+            if let Some(index) = disk_index {
+                index.write().unwrap_or_else(|e| e.into_inner()).insert(name.to_owned());
+            }
         }
         Err(e) => {
             let _ = std::fs::remove_file(&tmp);
@@ -922,6 +1135,13 @@ fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
             }
         }
     }
+}
+
+#[cfg(test)]
+fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
+    let dirs_created = [const { AtomicBool::new(false) }; 256];
+    let hdr = header(blob);
+    write_with_header(dir, &dirs_created, None, name, &hdr, blob, replace);
 }
 
 /// Called once a second by the host's sweep: at most

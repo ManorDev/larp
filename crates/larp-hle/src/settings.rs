@@ -1040,14 +1040,29 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
 /// # Safety
 /// `block` must be the title's settings block, [`BLOCK_SIZE`] bytes,
 /// writable, and not read by another thread meanwhile.
+fn is_lod_scale_key(key: &str) -> bool {
+    key == "object_detail_distance"
+}
+
+fn should_skip_taa_zero(upscaler_active: bool, value: f64) -> bool {
+    upscaler_active && value == 0.0
+}
+
+fn upscaler_active(opts: &[Opt]) -> bool {
+    opts.iter()
+        .find(|x| x.def.target == Target::Upscaler)
+        .is_some_and(|x| x.written() != Some(0.0))
+}
+
 pub unsafe fn applying(block: *mut u8) {
     let mut guard = state();
     let Some(s) = guard.as_mut() else { return };
     let first = !s.applied;
     s.applied = true;
+    let upscaler_on = upscaler_active(&s.opts);
     let mut ours = Vec::new();
     for o in &mut s.opts {
-        if o.def.key == "lod_scale" {
+        if is_lod_scale_key(o.def.key) {
             lod_want(o.written());
         }
         // SAFETY: the caller's block.
@@ -1059,6 +1074,15 @@ pub unsafe fn applying(block: *mut u8) {
             Some(v) => {
                 if first {
                     o.title = Some(was);
+                }
+                if o.def.key == "taa" && should_skip_taa_zero(upscaler_on, v) {
+                    static SAID: std::sync::Once = std::sync::Once::new();
+                    SAID.call_once(|| {
+                        tracing::warn!(
+                            "settings: ignoring taa=0 while FSR/DLSS/DittoSR upscaler is active (leave taa=default to avoid upscaler glitches)"
+                        );
+                    });
+                    continue;
                 }
                 // SAFETY: as above, and writable (the caller).
                 unsafe { put(block, o.def.target, v) };
@@ -1155,15 +1179,25 @@ pub unsafe fn asking(manager: usize) {
     unsafe {
         std::ptr::copy_nonoverlapping((manager + m.current_at) as *const u8, block, BLOCK_SIZE)
     };
+    let upscaler_on = upscaler_active(&s.opts);
     let mut given = Vec::new();
     for o in &mut s.opts {
         let Some(pick) = o.queued.take() else {
             continue;
         };
         o.running = pick;
+        if is_lod_scale_key(o.def.key) {
+            lod_want(o.written());
+        }
         if o.def.target.in_block()
             && let Some(v) = pick.map(|i| o.def.choices[i].value).or(o.title)
         {
+            if o.def.key == "taa" && should_skip_taa_zero(upscaler_on, v) {
+                tracing::warn!(
+                    "settings: ignoring taa=0 while FSR/DLSS/DittoSR upscaler is active (leave taa=default)"
+                );
+                continue;
+            }
             // SAFETY: our copy, BLOCK_SIZE bytes.
             unsafe { put(block, o.def.target, v) };
             given.push(format!("{}={}", o.def.key, o.number(v)));
@@ -1366,5 +1400,14 @@ mod tests {
         assert_eq!(scale_from_env("0.75"), Some(("0.75".to_owned(), 0.75)));
         assert_eq!(scale_from_env("0.2"), None);
         assert_eq!(scale_from_env("junk"), None);
+    }
+
+    #[test]
+    fn lod_scale_key_and_taa_upscaler_guard_work() {
+        assert!(super::is_lod_scale_key("object_detail_distance"));
+        assert!(!super::is_lod_scale_key("lod_scale"));
+        assert!(super::should_skip_taa_zero(true, 0.0));
+        assert!(!super::should_skip_taa_zero(false, 0.0));
+        assert!(!super::should_skip_taa_zero(true, 1.0));
     }
 }

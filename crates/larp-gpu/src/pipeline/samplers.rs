@@ -92,7 +92,7 @@ static MADE: OnceLock<Mutex<Made>> = OnceLock::new();
 /// Makes the title's samplers in their order. Called right after the device
 /// is made, before anything else has a static sampler.
 pub(crate) fn prime(device: &ID3D12Device) {
-    if crate::host::on_wine() || !nvidia(device) {
+    if !nvidia(device) {
         return;
     }
     let mut roots = Vec::with_capacity(TITLE.len());
@@ -213,7 +213,7 @@ fn run() -> u128 {
     *RUN.get_or_init(|| std::time::UNIX_EPOCH.elapsed().map_or(0, |t| t.as_nanos()) ^ u128::from(std::process::id()) << 96)
 }
 
-fn nvidia(device: &ID3D12Device) -> bool {
+pub(crate) fn nvidia(device: &ID3D12Device) -> bool {
     // SAFETY: plain calls on live objects.
     unsafe {
         CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))

@@ -613,6 +613,10 @@ impl SystemCommit {
     }
 }
 
+pub(super) fn commit_headroom_gib() -> Option<u64> {
+    SystemCommit::sample().map(|c| c.headroom() >> 30)
+}
+
 /// Graphics pipelines kept for draws, including those retained at warmup, compute
 /// pipelines (all kept), and the graphics pipelines released as soon as
 /// made because nothing had asked ([`Pending::make`]).
@@ -1843,8 +1847,6 @@ const MAKING: u8 = 3;
 /// whose new shaders no other worker is compiling: a material's variants
 /// run to more than 64 in the world's load (a model of the queue over its
 /// 22,882 pipelines left 441 such starts at 64, 4 at 256).
-const GRAPHICS_SCAN: usize = 256;
-
 struct Queue {
     /// Compute pipelines, made ahead of the graphics variants: the slowest
     /// to make start with every worker free, not as the last few. (Each
@@ -1859,6 +1861,9 @@ struct Queue {
     /// Of those, the ones the first pipeline is still being made with, and
     /// by which worker: until that worker pops again ([`Queue::done`]).
     compiling: Vec<(usize, usize)>,
+    /// Graphics pipelines parked because one of their shaders was in `compiling`
+    /// (keyed by that shader's key), re-queued when that shader finishes.
+    deferred: Option<std::collections::HashMap<usize, Vec<Arc<Pending>>>>,
 }
 
 impl Queue {
@@ -1869,12 +1874,32 @@ impl Queue {
             requested: VecDeque::new(),
             started: BTreeSet::new(),
             compiling: Vec::new(),
+            deferred: None,
         }
     }
 
     /// Worker `worker` made what it popped last (or leaves).
     fn done(&mut self, worker: usize) {
-        self.compiling.retain(|&(w, _)| w != worker);
+        let mut finished = Vec::new();
+        let mut i = 0;
+        while i < self.compiling.len() {
+            if self.compiling[i].0 == worker {
+                finished.push(self.compiling.swap_remove(i).1);
+            } else {
+                i += 1;
+            }
+        }
+        if let Some(deferred) = self.deferred.as_mut() {
+            for key in finished {
+                if let Some(waiters) = deferred.remove(&key) {
+                    for p in waiters.into_iter().rev() {
+                        if p.queue_state.load(Ordering::Relaxed) == QUEUED {
+                            self.queued.push_front(p);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Queues a pipeline, or puts a queued one among those asked for.
@@ -1932,24 +1957,47 @@ impl Queue {
     /// with this (2,000 of them: 1,151-1,177 s against 856-907 s).
     /// Only the order changes, never what is made.
     fn pop_graphics(&mut self) -> Option<Arc<Pending>> {
-        // A queued entry can have been asked for since, and claimed.
-        while self.queued.front().is_some_and(|p| p.queue_state.load(Ordering::Relaxed) != QUEUED) {
-            self.queued.pop_front();
+        while let Some(p) = self.queued.pop_front() {
+            if p.queue_state.load(Ordering::Relaxed) != QUEUED {
+                continue;
+            }
+            let conflict = p
+                .stage_keys()
+                .find(|k| self.compiling.iter().any(|&(_, c)| c == *k));
+            if let Some(conflict) = conflict {
+                self.deferred
+                    .get_or_insert_with(std::collections::HashMap::new)
+                    .entry(conflict)
+                    .or_default()
+                    .push(p);
+                continue;
+            }
+            return Some(p);
         }
-        let compiling = &self.compiling;
-        let at = if compiling.is_empty() {
-            0
-        } else {
-            self.queued
-                .iter()
-                .take(GRAPHICS_SCAN)
-                .position(|p| {
-                    p.queue_state.load(Ordering::Relaxed) == QUEUED
-                        && !p.stage_keys().any(|k| compiling.iter().any(|&(_, c)| c == k))
-                })
-                .unwrap_or(0)
-        };
-        self.queued.remove(at)
+        // Only conflicting variants remain; pull one so workers never stall.
+        if let Some(deferred) = self.deferred.as_mut() {
+            let empty_key = deferred.iter().find_map(|(&k, v)| v.is_empty().then_some(k));
+            if let Some(k) = empty_key {
+                deferred.remove(&k);
+            }
+            let first_key = deferred.keys().next().copied();
+            if let Some(key) = first_key
+                && let Some(mut waiters) = deferred.remove(&key)
+            {
+                let mut picked = None;
+                for p in waiters.drain(..) {
+                    if picked.is_none() && p.queue_state.load(Ordering::Relaxed) == QUEUED {
+                        picked = Some(p);
+                    } else if p.queue_state.load(Ordering::Relaxed) == QUEUED {
+                        self.queued.push_back(p);
+                    }
+                }
+                if picked.is_some() {
+                    return picked;
+                }
+            }
+        }
+        None
     }
 }
 static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
@@ -2054,9 +2102,19 @@ fn total_ram_gib() -> Option<u64> {
 /// pipelines, the driver's own cache empty): 8 workers 2,104 s and 9.9 GB
 /// private at most, 9 workers 1,854 s and 9.5 GB, 12 workers 1,723 s and
 /// 11.5 GB with 13 GB of the PC's memory still free.
-fn default_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
-    let cpu_target = (logical * 3 / 4).clamp(2, 24);
-    cpu_target.min(memory_cap(ram_gib)).max(2)
+fn default_workers_for(logical: usize, _ram_gib: Option<u64>) -> usize {
+    if logical <= 16 {
+        (logical / 2).clamp(2, 8)
+    } else {
+        (logical * 3 / 4).clamp(2, 24)
+    }
+}
+
+/// The most cold driver compiles a PC's memory lets run at once
+/// (enforced by [`super::blobs`]'s `CompileGate`, while shader translation
+/// and warm blob loads use full CPU worker concurrency).
+pub(super) fn compile_cap() -> usize {
+    memory_cap(total_ram_gib())
 }
 
 /// The most workers a PC's memory lets compile at once.
@@ -2073,11 +2131,10 @@ fn memory_cap(ram_gib: Option<u64>) -> usize {
 }
 
 /// How many workers make pipelines while the title is held at its menu
-/// ([`holding_input`]): one for each logical processor, up to 24 and to what
-/// the memory lets ([`memory_cap`]). The title draws its menu and nothing
-/// else then, and the workers stay below its threads' priority.
-fn hold_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
-    logical.clamp(2, 24).min(memory_cap(ram_gib)).max(default_workers_for(logical, ram_gib))
+/// ([`holding_input`]): one for each logical processor, up to 24. Cold
+/// driver compiles remain gated by [`compile_cap`].
+fn hold_workers_for(logical: usize, _ram_gib: Option<u64>) -> usize {
+    logical.clamp(2, 24)
 }
 
 /// Whether worker `index` leaves: one of those only the hold has
@@ -2711,22 +2768,21 @@ mod tests {
     }
 
     #[test]
-    fn default_workers_are_capped_by_memory_and_never_exceed_the_processors_share() {
-        // 12 threads: 9 by the processors, 8 with 32 GiB (reported as 31).
-        assert_eq!(default_workers_for(12, Some(31)), 9);
-        assert_eq!(default_workers_for(12, Some(32)), 9);
-        assert_eq!(default_workers_for(24, Some(31)), 12);
-        assert_eq!(default_workers_for(12, Some(15)), 4);
-        assert_eq!(default_workers_for(12, Some(23)), 6);
-        assert_eq!(default_workers_for(12, Some(63)), 9);
-        assert_eq!(default_workers_for(12, None), 8);
-        // A large PC keeps what it had without the cap.
-        assert_eq!(default_workers_for(32, Some(63)), 16);
-        assert_eq!(default_workers_for(32, Some(127)), 24);
+    fn default_workers_follow_cpu_count_while_memory_cap_gates_cold_compiles() {
+        assert_eq!(default_workers_for(12, Some(15)), 6);
+        assert_eq!(default_workers_for(12, Some(31)), 6);
+        assert_eq!(default_workers_for(24, Some(31)), 18);
+        assert_eq!(default_workers_for(32, Some(63)), 24);
         assert_eq!(default_workers_for(64, Some(255)), 24);
-        // Never fewer than 2, and memory never raises the count.
         assert_eq!(default_workers_for(1, Some(7)), 2);
-        assert_eq!(default_workers_for(4, Some(127)), 3);
+        assert_eq!(default_workers_for(4, Some(127)), 2);
+
+        assert_eq!(memory_cap(Some(15)), 4);
+        assert_eq!(memory_cap(Some(23)), 6);
+        assert_eq!(memory_cap(Some(31)), 12);
+        assert_eq!(memory_cap(Some(63)), 16);
+        assert_eq!(memory_cap(Some(127)), 24);
+        assert_eq!(memory_cap(None), 8);
     }
 
     fn pending(stage: &'static str, name: &str) -> Arc<Pending> {
@@ -2757,6 +2813,33 @@ mod tests {
         assert_eq!(queue.push(&v2, REQUESTED), Some(false));
         assert_eq!(drained(&mut queue), ["v2", "c1", "c2", "v1"]);
         assert_eq!(v1.queue_state.load(Ordering::Relaxed), MAKING);
+    }
+
+    #[test]
+    fn queue_parks_over_300_conflicting_variants_and_wakes_on_done() {
+        let mut queue = Queue::new();
+        let shared_vs = shader("vertex", "shared_vs");
+        let shared_ps = shader("pixel", "shared_ps");
+        let other_vs = shader("vertex", "other_vs");
+        let other_ps = shader("pixel", "other_ps");
+
+        let first = Arc::new(Pending::new(vec![shared_vs.clone(), shared_ps.clone()], None));
+        queue.push(&first, QUEUED);
+        for i in 0..300 {
+            let ps = shader("pixel", &format!("ps_{i}"));
+            let p = Arc::new(Pending::new(vec![shared_vs.clone(), ps], None));
+            queue.push(&p, QUEUED);
+        }
+        let independent = Arc::new(Pending::new(vec![other_vs, other_ps], None));
+        queue.push(&independent, QUEUED);
+
+        // Worker 0 claims `first` (`shared_vs` is now compiling).
+        assert!(Arc::ptr_eq(&queue.pop(0).unwrap(), &first));
+        // Worker 1 skips all 300 conflicting variants in O(1) and picks `independent`.
+        assert!(Arc::ptr_eq(&queue.pop(1).unwrap(), &independent));
+        // Once worker 0 finishes, the 300 parked variants wake back onto `queued`.
+        queue.done(0);
+        assert_eq!(queue.queued.len(), 300);
     }
 
     fn shader(stage: &'static str, name: &str) -> Arc<Shader> {
@@ -2834,12 +2917,11 @@ mod tests {
     }
 
     #[test]
-    fn the_hold_has_a_worker_for_each_processor_within_the_memory_and_the_extra_leave_after() {
+    fn the_hold_has_a_worker_for_each_processor_and_the_extra_leave_after() {
         assert_eq!(hold_workers_for(12, Some(31)), 12);
-        assert_eq!(hold_workers_for(12, Some(15)), 4);
-        assert_eq!(hold_workers_for(12, Some(23)), 6);
-        assert_eq!(hold_workers_for(16, Some(31)), 12);
-        assert_eq!(hold_workers_for(32, Some(63)), 16);
+        assert_eq!(hold_workers_for(12, Some(15)), 12);
+        assert_eq!(hold_workers_for(16, Some(31)), 16);
+        assert_eq!(hold_workers_for(32, Some(63)), 24);
         assert_eq!(hold_workers_for(64, Some(255)), 24);
         assert_eq!(hold_workers_for(1, None), 2);
         for (logical, ram) in [(1, None), (4, Some(7)), (12, Some(31)), (32, Some(127)), (128, Some(15))] {

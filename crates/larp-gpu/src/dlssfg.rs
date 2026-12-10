@@ -1262,6 +1262,29 @@ fn late_pacer_skips_only_superseded_generated_pictures() {
 
 /// Everything the presenting side has, under one lock: the thread that
 /// presents the title's frames and [`pacer`] take turns.
+/// Spin-loop tail for [`pacer`] so deadlines land with sub-millisecond precision.
+const PACER_SPIN_TAIL: Duration = Duration::from_micros(1_500);
+/// Ring-buffer length for median-filtered frame-step smoothing.
+const STEP_HISTORY: usize = 5;
+
+struct OwnedEvent(windows::Win32::Foundation::HANDLE);
+
+// SAFETY: A Win32 auto-reset event handle is safe to signal, wait on, and close from any thread.
+unsafe impl Send for OwnedEvent {}
+// SAFETY: A Win32 event handle can be waited on/signaled concurrently via `Arc`.
+unsafe impl Sync for OwnedEvent {}
+
+impl Drop for OwnedEvent {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: owned Win32 event handle.
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
 struct Presenting {
     swap_chain: IDXGISwapChain3,
     /// The size and format of the swap chain's buffers.
@@ -1297,6 +1320,12 @@ struct Presenting {
     /// ready long before its time, would otherwise follow it by that much
     /// less than a step (short and long steps in turn).
     anchor: Option<(u64, Instant)>,
+    /// Reusable Win32 event for `ID3D12Fence::SetEventOnCompletion` in [`pacer`].
+    fence_event: Option<Arc<OwnedEvent>>,
+    /// Recent clamped frame steps for median-smoothed cadence.
+    steps: [Duration; STEP_HISTORY],
+    steps_len: usize,
+    steps_pos: usize,
 }
 
 // SAFETY: host objects that are free-threaded (a swap chain, a fence, lists
@@ -1316,6 +1345,11 @@ impl Presenting {
     fn new(host: &Host, swap_chain: &IDXGISwapChain3, window: ([u32; 2], DXGI_FORMAT)) -> Option<Presenting> {
         // SAFETY: plain object creation.
         let fence = unsafe { host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
+        // SAFETY: auto-reset unnamed event for sub-ms fence completion waits.
+        let fence_event = unsafe { windows::Win32::System::Threading::CreateEventW(None, false, false, None) }
+            .ok()
+            .filter(|h| !h.is_invalid())
+            .map(|h| Arc::new(OwnedEvent(h)));
         Some(Presenting {
             swap_chain: swap_chain.clone(),
             window,
@@ -1334,7 +1368,20 @@ impl Presenting {
             step: Duration::from_micros(33_333),
             failures: 0,
             anchor: None,
+            fence_event,
+            steps: [Duration::ZERO; STEP_HISTORY],
+            steps_len: 0,
+            steps_pos: 0,
         })
+    }
+
+    fn wake_fence_event(&self) {
+        if let Some(event) = self.fence_event.as_ref() {
+            // SAFETY: valid Win32 event handle.
+            unsafe {
+                let _ = windows::Win32::System::Threading::SetEvent(event.0);
+            }
+        }
     }
 
     /// With the card's time summed (`crate::cardzones::times`): every list
@@ -2043,6 +2090,7 @@ fn switch(
         if let Some(mut p) = presenting.take() {
             // The last frame's own picture before the caller presents this
             // one; then nothing of ours runs when all of it is released.
+            p.wake_fence_event();
             p.catch_up(host);
             p.wait();
             p.land();
@@ -2131,10 +2179,7 @@ pub(crate) fn present(
     let now = Instant::now();
     if let Some(last) = p.last.replace(now) {
         p.step = now.duration_since(last);
-        // Half the last step and half the one before: one long frame does
-        // not double the next frame's steps.
-        let step = clamp_step(p.step);
-        p.interval = (p.interval + step) / 2;
+        p.interval = update_interval(p.interval, &mut p.steps, &mut p.steps_len, &mut p.steps_pos, p.step);
     }
     let inputs = held(&SUBMITTED).take();
     // Why this frame is presented as it is, if it is.
@@ -2426,6 +2471,7 @@ pub(crate) fn present(
         p.waiting.push_back((now + step * k, Shown::Generated(k as usize)));
     }
     p.waiting.push_back((now + step * each, Shown::Kept));
+    p.wake_fence_event();
     drop(presenting);
     WAITING.notify_one();
     true
@@ -2441,6 +2487,9 @@ pub(crate) fn before_resize() {
     p.anchor = None;
     p.anew = true;
     p.earlier = None;
+    p.steps_len = 0;
+    p.steps_pos = 0;
+    p.wake_fence_event();
     p.wait();
 }
 
@@ -2455,6 +2504,30 @@ fn pace_from_made() -> bool {
 /// Clamps a measured title frame step before smoothing into `Presenting::interval`.
 fn clamp_step(step: Duration) -> Duration {
     step.clamp(Duration::from_millis(4), Duration::from_millis(160))
+}
+
+/// Updates `current` using a rolling median over up to [`STEP_HISTORY`] recent
+/// clamped frame steps, preventing a single-frame CPU hitch from swinging the
+/// next frame's pacing interval by 50%.
+fn update_interval(
+    current: Duration,
+    history: &mut [Duration; STEP_HISTORY],
+    len: &mut usize,
+    pos: &mut usize,
+    raw_step: Duration,
+) -> Duration {
+    let clamped = clamp_step(raw_step);
+    history[*pos] = clamped;
+    *pos = (*pos + 1) % STEP_HISTORY;
+    *len = (*len + 1).min(STEP_HISTORY);
+    let mut sorted = *history;
+    sorted[..*len].sort_unstable();
+    let median = sorted[*len / 2];
+    if *len == 1 {
+        median
+    } else {
+        (current * 3 + median) / 4
+    }
 }
 
 /// Maximum fence-wait / schedule-shift budget for `pacer()`'s anchor.
@@ -2499,6 +2572,18 @@ fn pacer() {
                 for (at, _) in p.waiting.iter_mut() {
                     *at += shift;
                 }
+            } else if let Some(event) = p.fence_event.as_ref().map(Arc::clone)
+                // SAFETY: our fence and auto-reset Win32 event.
+                && unsafe { p.fence.SetEventOnCompletion(value, event.0) }.is_ok()
+            {
+                let remaining_ms = most.saturating_sub(took).as_millis().clamp(1, 50) as u32;
+                drop(presenting);
+                // SAFETY: `Arc<OwnedEvent>` keeps the handle open until `WaitForSingleObject` returns.
+                unsafe {
+                    let _ = windows::Win32::System::Threading::WaitForSingleObject(event.0, remaining_ms);
+                }
+                presenting = held(&PRESENTING);
+                continue;
             } else {
                 presenting = WAITING
                     .wait_timeout(presenting, Duration::from_micros(500))
@@ -2513,7 +2598,28 @@ fn pacer() {
             Some(at) => {
                 let now = Instant::now();
                 if at > now {
-                    WAITING.wait_timeout(presenting, at - now).unwrap_or_else(|e| e.into_inner()).0
+                    let rem = at - now;
+                    if rem > PACER_SPIN_TAIL {
+                        WAITING
+                            .wait_timeout(presenting, rem - PACER_SPIN_TAIL)
+                            .unwrap_or_else(|e| e.into_inner())
+                            .0
+                    } else {
+                        drop(presenting);
+                        while Instant::now() < at {
+                            std::hint::spin_loop();
+                        }
+                        let mut presenting = held(&PRESENTING);
+                        let now = Instant::now();
+                        if let Some(p) = presenting.as_mut()
+                            && let Some((shown, skipped)) = take_due(&mut p.waiting, now)
+                        {
+                            if skipped != 0 { DROPPED.fetch_add(skipped, Relaxed); }
+                            let _zone = larp_tracy::zone!("frame generation: show a waiting picture");
+                            p.show(host, shown);
+                        }
+                        presenting
+                    }
                 } else {
                     if let Some(p) = presenting.as_mut()
                         && let Some((shown, skipped)) = take_due(&mut p.waiting, now)
@@ -2995,7 +3101,28 @@ mod streamline_camera_tests {
 
 #[cfg(test)]
 mod pacing_tests {
-    use super::{Duration, anchor_wait_cap, clamp_step};
+    use super::{Duration, STEP_HISTORY, anchor_wait_cap, clamp_step, update_interval};
+
+    #[test]
+    fn update_interval_rejects_single_frame_hitch_spike() {
+        let mut history = [Duration::ZERO; STEP_HISTORY];
+        let mut len = 0;
+        let mut pos = 0;
+        let base = Duration::from_micros(33_333);
+        let mut interval = base;
+        for _ in 0..4 {
+            interval = update_interval(interval, &mut history, &mut len, &mut pos, base);
+        }
+        // A single 100 ms hitch must not pull the smoothed interval away from ~33.3 ms.
+        let after_hitch = update_interval(
+            interval,
+            &mut history,
+            &mut len,
+            &mut pos,
+            Duration::from_millis(100),
+        );
+        assert_eq!(after_hitch, base);
+    }
 
     #[test]
     fn clamp_step_bounds_low_fps_and_spikes() {

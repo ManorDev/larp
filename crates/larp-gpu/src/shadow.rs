@@ -922,6 +922,36 @@ fn workers() -> &'static Workers {
     workers
 }
 
+struct BatchDone {
+    left: std::sync::atomic::AtomicUsize,
+    done: Mutex<bool>,
+    wake: std::sync::Condvar,
+}
+
+impl BatchDone {
+    fn new(n: usize) -> Arc<Self> {
+        Arc::new(Self {
+            left: std::sync::atomic::AtomicUsize::new(n),
+            done: Mutex::new(false),
+            wake: std::sync::Condvar::new(),
+        })
+    }
+
+    fn finish_one(&self) {
+        if self.left.fetch_sub(1, Ordering::AcqRel) == 1 {
+            *self.done.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            self.wake.notify_all();
+        }
+    }
+
+    fn wait_all(&self) {
+        let mut done = self.done.lock().unwrap_or_else(|e| e.into_inner());
+        while !*done {
+            done = self.wake.wait(done).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
 /// Runs `jobs` on the kept threads and on this one, and returns when all
 /// of them are done. The jobs copy and compare memory; they do not panic.
 fn wide(jobs: Vec<Job>) {
@@ -937,26 +967,26 @@ fn wide(jobs: Vec<Job>) {
     let behind = WIDE_BEHIND.with(|b| b.get());
     let started = std::time::Instant::now();
     let workers = workers();
-    let left = Arc::new((Mutex::new(jobs.len()), std::sync::Condvar::new()));
+    let job_count = jobs.len();
+    let batch = BatchDone::new(job_count);
     {
         let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
         let jobs = jobs
             .into_iter()
             .map(|job| {
-                let left = left.clone();
+                let batch = batch.clone();
                 Box::new(move || {
                     job();
-                    let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-                    *n -= 1;
-                    if *n == 0 {
-                        left.1.notify_all();
-                    }
+                    batch.finish_one();
                 }) as Job
             })
             .collect();
         queue.push(WideBatch { id, jobs });
     }
-    workers.more.notify_all();
+    let wake_count = job_count.saturating_sub(1).min(std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6));
+    for _ in 0..wake_count {
+        workers.more.notify_one();
+    }
     loop {
         let job = {
             let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
@@ -977,12 +1007,8 @@ fn wide(jobs: Vec<Job>) {
         }
     }
     let ran = started.elapsed();
-    let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-    let _noted = crate::stall::doing(crate::stall::Doing::WideWait, *n as u64);
-    while *n > 0 {
-        n = left.1.wait(n).unwrap_or_else(|e| e.into_inner());
-    }
-    drop(n);
+    let _noted = crate::stall::doing(crate::stall::Doing::WideWait, batch.left.load(Ordering::Relaxed) as u64);
+    batch.wait_all();
     let at = if behind { 3 } else { 0 };
     WIDE_POOL[at].fetch_add(1, Ordering::Relaxed);
     WIDE_POOL[at + 1].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -2209,6 +2235,11 @@ impl Shadow {
         self.readback.as_ref()
     }
 
+    /// Whether this is a loose window copy (`shadow::LOOSE`).
+    pub(crate) fn is_window(&self) -> bool {
+        self.window
+    }
+
     /// Whether this is the copy of a buffer object of `crate::bufobj`'s
     /// class ([`Shadow::uploaded_copy`]).
     pub(crate) fn uploaded(&self) -> bool {
@@ -2229,13 +2260,32 @@ impl Shadow {
     fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
-        let buffer = host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?;
+        let h = host()?;
+        let mut slab = None;
+        let (buffer, data, owned) = if crate::cardmem::may_place(size) {
+            let placed = crate::ownedslab::place(size).and_then(|(heap, offset, placed)| {
+                let buf = h
+                    .owned_title_buffer(size, Some((&heap, offset)))
+                    .filter(|buf| crate::poolheap::hold(buf, &heap))?;
+                slab = Some(placed);
+                Some(buf)
+            });
+            let buf = match placed {
+                Some(buf) => buf,
+                None => h.uav_buffer(crate::hostmem::Pool::Copies, size)?,
+            };
+            (buf, std::ptr::null_mut(), true)
+        } else {
+            let (buf, data) = h.shared_buffer(crate::hostmem::Pool::Copies, size)?;
+            (buf, data, false)
+        };
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-        let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
+        let mut shadow = Shadow::new(buffer, data, gpu, start, len);
         *shadow.watched.get_mut() = NOT_WATCHED;
-        shadow.owned = true;
+        shadow.owned = owned;
+        shadow.slab = slab;
         shadow.uploaded = Some(object);
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);

@@ -187,8 +187,11 @@ pub(super) const STARTS: &[Start] = &[
         key: "graphics_preset",
         store: Store::Menu,
         values: &[
-            ("performance", "menu.choice.performance"),
             ("restore", "look.preset.performance.restore"),
+            ("low", "menu.choice.low"),
+            ("medium", "menu.choice.medium"),
+            ("high", "menu.choice.high"),
+            ("ultra", "menu.choice.ultra"),
         ],
         first: None,
     },
@@ -283,7 +286,30 @@ fn set_controls_value_at(path: &std::path::Path, key: &str, to: &str) -> std::io
 /// The index of a start option's value as kept (0, the default, when not kept).
 pub(super) fn current(s: &State, i: usize) -> usize {
     if STARTS[i].key == "graphics_preset" {
-        return usize::from(performance_backup_available(s));
+        if let Some(idx) = match menu::value(s, GRAPHICS_PRESET_ACTIVE).as_deref() {
+            Some("low") => Some(1),
+            Some("medium") => Some(2),
+            Some("high") => Some(3),
+            Some("ultra") => Some(4),
+            _ => None,
+        } {
+            return idx;
+        }
+        for (idx, &(_, _, entries)) in PRESETS.iter().enumerate() {
+            let matches_all = entries.iter().all(|&(key, value)| {
+                let Some(opt) = s.opts.iter().find(|o| o.def.key == key) else {
+                    return true;
+                };
+                if opt.env.is_some() {
+                    return true;
+                }
+                super::parse(opt.def, value).is_some_and(|want| opt.wanted == want)
+            });
+            if matches_all && !s.opts.is_empty() {
+                return idx + 1;
+            }
+        }
+        return 0;
     }
     let o = &STARTS[i];
     if o.key == "panel_shown" {
@@ -401,10 +427,146 @@ pub(super) fn alt_enter_switched(s: &mut State, borderless: bool) {
     println!("settings       Alt+Enter: display_mode -> {} (kept for the next start)", name(o.values[to].1));
 }
 
-const PERFORMANCE_SETTINGS: &[(&str, &str)] = &[
-    ("upscaler_mode", "ultra performance"),
-    ("texture_detail", "2 levels down"),
+const PRESET_LOW: &[(&str, &str)] = &[
+    ("upscaler_mode", "balanced"),
+    ("upscaler_sharpening", "0.5"),
+    ("texture_detail", "1 level down"),
+    ("object_detail_distance", "0.75"),
+    ("grass_lod", "0.5"),
+    ("small_cull_threshold", "2"),
+    ("vehicle_hd_count", "2"),
+    ("imposter_quality", "low"),
+    ("texture_upgrades_a_frame", "2"),
+    ("vrs_enabled", "on"),
+    ("ssro_sample_count", "1"),
+    ("pom_quality", "low"),
+    ("tessellation", "low"),
+    ("tree_tessellation_enabled", "off"),
+    ("water_tessellation_quality", "low"),
+    ("lighting_quality", "low"),
+    ("particle_quality", "low"),
+    ("decal_quality", "low"),
+    ("volumetrics_quality", "low"),
+    ("water_quality", "low"),
+    ("water_surface_wave_sim_quality", "low"),
+    ("water_reflection_ssr", "off"),
+    ("tree_quality", "low"),
+    ("fur_display_quality", "low"),
+    ("hair_simulation_quality", "low"),
+    ("hair_gpu_memory_budget", "low"),
+    ("shadow_grass_shadows", "low"),
+    ("shadow_alpha_shadow_quality", "low"),
+    ("shadow_particle_shadows", "off"),
+    ("shadow_long_shadows", "off"),
 ];
+
+const PRESET_MEDIUM: &[(&str, &str)] = &[
+    ("upscaler_mode", "quality"),
+    ("upscaler_sharpening", "0.4"),
+    ("texture_detail", "full"),
+    ("object_detail_distance", "1"),
+    ("grass_lod", "0.75"),
+    ("small_cull_threshold", "1"),
+    ("vehicle_hd_count", "4"),
+    ("imposter_quality", "medium"),
+    ("texture_upgrades_a_frame", "5"),
+    ("vrs_enabled", "on"),
+    ("ssro_sample_count", "2"),
+    ("pom_quality", "medium"),
+    ("tessellation", "medium"),
+    ("tree_tessellation_enabled", "off"),
+    ("water_tessellation_quality", "medium"),
+    ("lighting_quality", "medium"),
+    ("particle_quality", "medium"),
+    ("decal_quality", "medium"),
+    ("volumetrics_quality", "medium"),
+    ("water_quality", "medium"),
+    ("water_surface_wave_sim_quality", "medium"),
+    ("water_reflection_ssr", "on"),
+    ("tree_quality", "medium"),
+    ("fur_display_quality", "medium"),
+    ("hair_simulation_quality", "medium"),
+    ("hair_gpu_memory_budget", "medium"),
+    ("shadow_grass_shadows", "medium"),
+    ("shadow_alpha_shadow_quality", "medium"),
+    ("shadow_particle_shadows", "off"),
+    ("shadow_long_shadows", "off"),
+];
+
+const PRESET_HIGH: &[(&str, &str)] = &[
+    ("upscaler_mode", "quality"),
+    ("upscaler_sharpening", "0.3"),
+    ("texture_detail", "full"),
+    ("object_detail_distance", "1"),
+    ("grass_lod", "1"),
+    ("small_cull_threshold", "0.5"),
+    ("vehicle_hd_count", "6"),
+    ("imposter_quality", "high"),
+    ("texture_upgrades_a_frame", "10"),
+    ("vrs_enabled", "default"),
+    ("ssro_sample_count", "4"),
+    ("pom_quality", "high"),
+    ("tessellation", "high"),
+    ("tree_tessellation_enabled", "on"),
+    ("water_tessellation_quality", "high"),
+    ("lighting_quality", "high"),
+    ("particle_quality", "high"),
+    ("decal_quality", "high"),
+    ("volumetrics_quality", "high"),
+    ("water_quality", "high"),
+    ("water_surface_wave_sim_quality", "high"),
+    ("water_reflection_ssr", "on"),
+    ("tree_quality", "high"),
+    ("fur_display_quality", "high"),
+    ("hair_simulation_quality", "high"),
+    ("hair_gpu_memory_budget", "high"),
+    ("shadow_grass_shadows", "high"),
+    ("shadow_alpha_shadow_quality", "high"),
+    ("shadow_particle_shadows", "on"),
+    ("shadow_long_shadows", "on"),
+];
+
+const PRESET_ULTRA: &[(&str, &str)] = &[
+    ("upscaler_mode", "ultra quality"),
+    ("upscaler_sharpening", "0.2"),
+    ("texture_detail", "full"),
+    ("object_detail_distance", "1.5"),
+    ("grass_lod", "1.5"),
+    ("small_cull_threshold", "0"),
+    ("vehicle_hd_count", "8"),
+    ("imposter_quality", "ultra"),
+    ("texture_upgrades_a_frame", "20"),
+    ("vrs_enabled", "off"),
+    ("ssro_sample_count", "8"),
+    ("pom_quality", "ultra"),
+    ("tessellation", "ultra"),
+    ("tree_tessellation_enabled", "on"),
+    ("water_tessellation_quality", "ultra"),
+    ("lighting_quality", "ultra"),
+    ("particle_quality", "ultra"),
+    ("decal_quality", "ultra"),
+    ("volumetrics_quality", "ultra"),
+    ("water_quality", "ultra"),
+    ("water_surface_wave_sim_quality", "ultra"),
+    ("water_reflection_ssr", "on"),
+    ("tree_quality", "ultra"),
+    ("fur_display_quality", "ultra"),
+    ("hair_simulation_quality", "ultra"),
+    ("hair_gpu_memory_budget", "ultra"),
+    ("shadow_grass_shadows", "ultra"),
+    ("shadow_alpha_shadow_quality", "ultra"),
+    ("shadow_particle_shadows", "on"),
+    ("shadow_long_shadows", "on"),
+];
+
+const PRESETS: [(&str, &str, &[(&str, &str)]); 4] = [
+    ("low", "Low", PRESET_LOW),
+    ("medium", "Medium", PRESET_MEDIUM),
+    ("high", "High", PRESET_HIGH),
+    ("ultra", "Ultra", PRESET_ULTRA),
+];
+
+const GRAPHICS_PRESET_ACTIVE: &str = "graphics_preset_active";
 const PERFORMANCE_BACKUP_MARKER: &str = "performance_preset_backup";
 
 fn performance_backup_key(key: &str) -> String {
@@ -415,11 +577,18 @@ pub(super) fn performance_backup_available(s: &State) -> bool {
     menu::value(s, PERFORMANCE_BACKUP_MARKER).as_deref() == Some("1")
 }
 
-/// Apply only the two graphics options with a documented, direct performance
-/// trade-off. Save their previous values in menu_style.ini for later restore.
-pub(super) fn apply_performance_preset(s: &mut State) {
+/// Apply one of the safe `Low / Medium / High / Ultra` presets (`preset_idx` 1..=4)
+/// or restore the captured previous settings (`0`).
+pub(super) fn apply_graphics_preset(s: &mut State, preset_idx: usize) {
+    if preset_idx == 0 {
+        restore_performance_preset(s);
+        return;
+    }
+    let Some(&(tag, label, entries)) = PRESETS.get(preset_idx - 1) else {
+        return;
+    };
     let had_backup = performance_backup_available(s);
-    let targets: Vec<(usize, &str, super::Pick)> = PERFORMANCE_SETTINGS
+    let targets: Vec<(usize, &str, super::Pick)> = entries
         .iter()
         .filter_map(|&(key, value)| {
             let index = s.opts.iter().position(|o| o.def.key == key)?;
@@ -448,20 +617,23 @@ pub(super) fn apply_performance_preset(s: &mut State) {
         menu::set_value(s, PERFORMANCE_BACKUP_MARKER, Some("1"));
     }
 
-    for (index, _, value) in targets {
-        menu::change(s, index, value);
-    }
-    s.menu.note = Some(larp_core::i18n::text("look.preset.performance.applied").to_owned());
+    let batch: Vec<(usize, super::Pick)> = targets.into_iter().map(|(index, _, value)| (index, value)).collect();
+    menu::change_batch(s, &batch);
+    menu::set_value(s, GRAPHICS_PRESET_ACTIVE, Some(tag));
+    s.menu.note = Some(format!(
+        "Graphics preset applied: {label}. Select Restore previous to undo."
+    ));
 }
 
 /// Restore the exact values captured before the first preset application.
 pub(super) fn restore_performance_preset(s: &mut State) {
     if !performance_backup_available(s) {
+        menu::set_value(s, GRAPHICS_PRESET_ACTIVE, None);
         s.menu.note = Some(larp_core::i18n::text("look.preset.performance.no_backup").to_owned());
         return;
     }
 
-    let previous: Vec<(usize, super::Pick)> = PERFORMANCE_SETTINGS
+    let previous: Vec<(usize, super::Pick)> = PRESET_LOW
         .iter()
         .filter_map(|&(key, _)| {
             let value = menu::value(s, &performance_backup_key(key))?;
@@ -470,22 +642,13 @@ pub(super) fn restore_performance_preset(s: &mut State) {
         })
         .collect();
 
-    for (index, value) in previous {
-        menu::change(s, index, value);
-    }
-    for &(key, _) in PERFORMANCE_SETTINGS {
+    menu::change_batch(s, &previous);
+    for &(key, _) in PRESET_LOW {
         menu::set_value(s, &performance_backup_key(key), None);
     }
     menu::set_value(s, PERFORMANCE_BACKUP_MARKER, None);
+    menu::set_value(s, GRAPHICS_PRESET_ACTIVE, None);
     s.menu.note = Some(larp_core::i18n::text("look.preset.performance.restored").to_owned());
-}
-
-pub(super) fn toggle_performance_preset(s: &mut State) {
-    if performance_backup_available(s) {
-        restore_performance_preset(s);
-    } else {
-        apply_performance_preset(s);
-    }
 }
 
 // ---------------------------------------------------------------- restart
@@ -676,18 +839,33 @@ mod tests {
     }
 
     #[test]
-    fn performance_preset_only_uses_known_picture_settings() {
-        for &(key, value) in PERFORMANCE_SETTINGS {
-            let setting = larp_game::settings::SETTINGS
-                .iter()
-                .find(|setting| setting.key == key)
-                .unwrap();
-            assert_eq!(
-                setting.page,
-                larp_game::settings::Page::Picture,
-                "{key} must remain a tested picture setting"
-            );
-            assert!(super::super::parse(setting, value).is_some(), "{key} must offer {value}");
+    fn graphics_presets_only_use_safe_live_settings() {
+        let base_keys: Vec<&str> = PRESET_LOW.iter().map(|&(k, _)| k).collect();
+        for &(tag, _, entries) in &PRESETS {
+            let keys: Vec<&str> = entries.iter().map(|&(k, _)| k).collect();
+            assert_eq!(keys, base_keys, "preset {tag} must share identical keys");
+            for &(key, value) in entries {
+                let setting = larp_game::settings::SETTINGS
+                    .iter()
+                    .find(|setting| setting.key == key)
+                    .unwrap_or_else(|| panic!("preset {tag}: unknown setting {key}"));
+                if setting.target.in_block() {
+                    assert_eq!(
+                        setting.when,
+                        larp_game::settings::When::Now,
+                        "preset {tag}: title setting {key} must be When::Now to avoid mid-frame rebuild glitches"
+                    );
+                } else {
+                    assert!(
+                        !matches!(setting.when, larp_game::settings::When::Start(_)),
+                        "preset {tag}: layer setting {key} must apply live without restart"
+                    );
+                }
+                assert!(
+                    super::super::parse(setting, value).is_some(),
+                    "preset {tag}: {key} must offer {value}"
+                );
+            }
         }
     }
 
@@ -747,5 +925,44 @@ mod tests {
                 seen.push(v);
             }
         }
+    }
+
+    #[test]
+    fn apply_graphics_preset_updates_all_options_in_one_batch() {
+        let dir = std::env::temp_dir().join(format!("larp-extra-preset-batch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch folder");
+        let opts = larp_game::settings::SETTINGS
+            .iter()
+            .map(|def| super::super::Opt {
+                def,
+                wanted: None,
+                running: None,
+                queued: None,
+                title: None,
+                env: None,
+            })
+            .collect();
+        let mut s = State {
+            path: dir.join("settings.ini"),
+            file: super::super::file::File::parse(""),
+            opts,
+            menu: super::super::menu::Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+        apply_graphics_preset(&mut s, 1); // Low
+        let tree = s.opts.iter().find(|o| o.def.key == "tree_quality").expect("tree_quality");
+        let tex = s.opts.iter().find(|o| o.def.key == "texture_detail").expect("texture_detail");
+        assert_eq!(tree.wanted.map(|i| tree.def.choices[i].text), Some("low"));
+        assert_eq!(tex.wanted.map(|i| tex.def.choices[i].text), Some("1 level down"));
+        assert_eq!(current(&s, start("graphics_preset").expect("graphics_preset")), 1);
+
+        restore_performance_preset(&mut s);
+        let tree_after = s.opts.iter().find(|o| o.def.key == "tree_quality").expect("tree_quality");
+        assert_eq!(tree_after.wanted, None);
+        assert_eq!(current(&s, start("graphics_preset").expect("graphics_preset")), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

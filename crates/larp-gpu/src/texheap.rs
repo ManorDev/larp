@@ -123,7 +123,7 @@ pub(crate) fn texture(
     let grow = crate::cardmem::may_grow(BLOCK);
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours.
-    let made = unsafe {
+    let mut made = unsafe {
         larp_d3d12ma_texture(
             allocator.0,
             host.device.as_raw(),
@@ -136,6 +136,28 @@ pub(crate) fn texture(
             &mut saved,
         )
     };
+    if made.is_err() || texture.is_null() {
+        // Emergency mip-cache trim & single retry before permanently caching `unmade()`.
+        crate::mips::submission();
+        texture = std::ptr::null_mut();
+        bytes = 0;
+        how = 0;
+        saved = 0;
+        // SAFETY: same valid pointers as above.
+        made = unsafe {
+            larp_d3d12ma_texture(
+                allocator.0,
+                host.device.as_raw(),
+                desc,
+                state.0,
+                grow.into(),
+                &mut texture,
+                &mut bytes,
+                &mut how,
+                &mut saved,
+            )
+        };
+    }
     if made.is_err() || texture.is_null() {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {

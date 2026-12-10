@@ -3493,10 +3493,8 @@ impl State {
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };
             self.host_pipeline = p.pso.as_raw() as usize;
-            list.used_pipeline(&p.name);
             // The title may release the pipeline before it submits the list.
-            list.keep(&p.pso);
-            list.keep(&p.root);
+            list.keep_pipeline(&p.pso, &p.root, &p.name);
         }
         for stage in &p.stages {
             let t = stage.translated();
@@ -3510,7 +3508,7 @@ impl State {
                 crate::bvh::walker_bound(&stage.shader.hash);
             }
             if stage.walks_listed {
-                crate::rt::walks_bound(&stage.shader.hash);
+                crate::rt::walks_bound(&stage.shader.hash, &stage.walks_bound_warned);
             }
             // Structures it picks from the view heap: kept for the list, or the dispatch is
             // dropped before the host side is ready.
@@ -3520,7 +3518,7 @@ impl State {
             // A program that reads title memory by address and traces no host structure walks
             // the console's structures, which nothing builds.
             if plan.memory && !plan.structures {
-                crate::rt::walks_unbuilt(&stage.shader.hash);
+                crate::rt::walks_unbuilt(&stage.shader.hash, &stage.walks_unbuilt_warned);
             }
             STORES.set(t.stores);
             #[cfg(feature = "diagnostics")]

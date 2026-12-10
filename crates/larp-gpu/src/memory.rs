@@ -153,6 +153,18 @@ fn orphaned(holders: usize, used: u64, now: u64) -> bool {
     holders == 1 && used + IDLE_FRAMES <= now
 }
 
+/// Under VRAM/RAM pressure, also break the `LOOSE` <-> `Memory::copies`
+/// `strong_count == 2` pinning cycle for idle window copies so `shadow::let_go_idle`
+/// can reclaim them.
+fn orphaned_under_pressure(holders: usize, is_window: bool, used: u64, now: u64, pressure: bool) -> bool {
+    orphaned(holders, used, now) || (pressure && is_window && holders <= 2 && used + IDLE_FRAMES * 2 <= now)
+}
+
+fn under_memory_pressure() -> bool {
+    !crate::host::host_ram_ok()
+        || crate::cardmem::last_figures().is_some_and(|f| f.used > f.target())
+}
+
 /// Whether [`Memory::orphans`] runs: `LARP_MEMORY_ORPHANS=1`, off unless
 /// set. A shader that reaches such a copy's pages after it is let go reads
 /// zeros for a frame where it read the copy's last contents, which no run
@@ -488,14 +500,22 @@ impl Memory {
     /// another copy once all [`COPIES`] were out: until then the copy of a
     /// buffer the title released long ago stayed here, with its host
     /// buffers, and no other holder was left to free it.
-    fn orphans(&mut self) -> Vec<Arc<Shadow>> {
+    fn orphans(&mut self, pressure: bool) -> Vec<Arc<Shadow>> {
         let now = self.now;
         let numbers: Vec<usize> = self
             .copies
             .iter()
             .enumerate()
             .filter_map(|(n, c)| c.as_ref().map(|c| (n, c)))
-            .filter(|(_, c)| orphaned(Arc::strong_count(&c.shadow), c.used.get(), now))
+            .filter(|(_, c)| {
+                orphaned_under_pressure(
+                    Arc::strong_count(&c.shadow),
+                    c.shadow.is_window(),
+                    c.used.get(),
+                    now,
+                    pressure,
+                )
+            })
             .map(|(n, _)| n)
             .collect();
         let gone: Vec<Arc<Shadow>> = numbers.into_iter().filter_map(|n| self.take_back(n)).map(|c| c.shadow).collect();
@@ -691,8 +711,9 @@ pub(crate) fn ready(
         m.frame = frame;
         m.refused.clear();
         m.take_faults();
-        if orphans_let_go() {
-            let_go.0.extend(m.orphans());
+        let pressure = under_memory_pressure();
+        if orphans_let_go() || pressure {
+            let_go.0.extend(m.orphans(pressure));
         }
     }
     for &address in addresses {
@@ -841,5 +862,14 @@ mod tests {
         // Named in a frame after the one asked about (another thread moved
         // the frame on): not idle.
         assert!(!orphaned(1, used, used - 1));
+    }
+
+    #[test]
+    fn pressure_breaks_loose_window_pinning_after_double_idle_window() {
+        let used = 100;
+        assert!(!orphaned_under_pressure(2, true, used, used + IDLE_FRAMES, true));
+        assert!(orphaned_under_pressure(2, true, used, used + IDLE_FRAMES * 2, true));
+        assert!(!orphaned_under_pressure(2, false, used, used + IDLE_FRAMES * 2, true));
+        assert!(!orphaned_under_pressure(2, true, used, used + IDLE_FRAMES * 2, false));
     }
 }

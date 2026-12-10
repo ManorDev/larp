@@ -114,7 +114,7 @@ struct List {
     /// Ours, after the console layout: memory handed out by
     /// [`allocate_upload`], kept until the list is reset; the host list the
     /// calls record into (decision 0007), and the draw state the title set.
-    uploads: std::sync::Mutex<Vec<Vec<u8>>>,
+    uploads: std::sync::Mutex<UploadArena>,
     host: Option<crate::host::HostList>,
     state: std::sync::Mutex<crate::draw::State>,
     /// The parts of the recording before `host`, in order, each closed: the
@@ -261,9 +261,78 @@ pub(crate) fn with_recording<R>(
 /// for a fence runs it later, and the title may reset the list meanwhile.
 /// With it go the upload memory and the dynamic descriptor slots its
 /// commands name, kept until it has run.
+const UPLOAD_CHUNK: usize = 64 << 10;
+const UPLOAD_KEPT_CHUNKS: usize = 4;
+
+/// Reusable per-list bump arena for [`allocate_upload`] so steady-state calls
+/// avoid per-call heap allocations and full-buffer zero-fills.
+#[derive(Default)]
+struct UploadArena {
+    chunks: Vec<Vec<u8>>,
+    active: usize,
+    cursor: usize,
+}
+
+impl UploadArena {
+    fn alloc(&mut self, size: usize, align: usize) -> *mut u8 {
+        if let Some(chunk) = self.chunks.get_mut(self.active) {
+            let base = chunk.as_mut_ptr() as usize;
+            let aligned = (base + self.cursor + align - 1) & !(align - 1);
+            let offset = aligned - base;
+            if let Some(end) = offset.checked_add(size)
+                && end <= chunk.len()
+            {
+                self.cursor = end;
+                let ptr = aligned as *mut u8;
+                // SAFETY: `offset..end` is within `chunk` and exclusively handed out for this recording.
+                unsafe { std::ptr::write_bytes(ptr, 0, size) };
+                return ptr;
+            }
+            self.active += 1;
+            self.cursor = 0;
+        }
+        // Check if the next recycled chunk can fit this allocation.
+        if let Some(chunk) = self.chunks.get_mut(self.active) {
+            let base = chunk.as_mut_ptr() as usize;
+            let aligned = (base + align - 1) & !(align - 1);
+            let offset = aligned - base;
+            if let Some(end) = offset.checked_add(size)
+                && end <= chunk.len()
+            {
+                self.cursor = end;
+                let ptr = aligned as *mut u8;
+                // SAFETY: `offset..end` is within `chunk`.
+                unsafe { std::ptr::write_bytes(ptr, 0, size) };
+                return ptr;
+            }
+        }
+        let len = size.saturating_add(align).max(UPLOAD_CHUNK);
+        let mut chunk = vec![0u8; len];
+        let base = chunk.as_mut_ptr();
+        // SAFETY: `align_offset(align) + size <= len`.
+        let ptr = unsafe { base.add(base.align_offset(align)) };
+        let offset = ptr as usize - base as usize;
+        self.cursor = offset + size;
+        if self.active < self.chunks.len() {
+            self.chunks.insert(self.active, chunk);
+        } else {
+            self.active = self.chunks.len();
+            self.chunks.push(chunk);
+        }
+        ptr
+    }
+
+    fn reset(&mut self) {
+        self.chunks.retain(|c| c.len() == UPLOAD_CHUNK);
+        self.chunks.truncate(UPLOAD_KEPT_CHUNKS);
+        self.active = 0;
+        self.cursor = 0;
+    }
+}
+
 pub(crate) struct Detached {
     host: crate::host::HostList,
-    _uploads: Vec<Vec<u8>>,
+    _uploads: UploadArena,
     /// The recording's draw state; none with an earlier part of a list cut
     /// at waits (the state goes with the list's last part).
     _state: Option<crate::draw::State>,
@@ -724,7 +793,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
                     part.waits,
                     Detached {
                         host: part.host,
-                        _uploads: Vec::new(),
+                        _uploads: UploadArena::default(),
                         _state: None,
                     },
                 )
@@ -815,7 +884,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             places.push(taken.len());
             taken.push(Detached {
                 host: part.host,
-                _uploads: Vec::new(),
+                _uploads: UploadArena::default(),
                 _state: None,
             });
         }
@@ -976,7 +1045,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     // Every submission of the list has run (submissions are waited for).
     // SAFETY: the title passes one of our lists.
     let uploads = unsafe { &(*this.cast::<List>()).uploads };
-    uploads.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    uploads.lock().unwrap_or_else(|e| e.into_inner()).reset();
     // The parts of a recording that was cut and never submitted go with it
     // (a submission takes the parts it runs).
     {
@@ -2070,22 +2139,17 @@ extern "system" fn reset_x(this: This, allocator: This, pipeline: This, _flags: 
 extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mut u8 {
     let _zone = larp_tracy::zone_fine!("list: allocate upload");
     // (both 32 bits wide: the upper halves of their registers are not the title's)
-    let (size, align) = (u64::from(size), (alignment as usize).max(16));
-    let Some(len) = usize::try_from(size).ok().and_then(|s| s.checked_add(align)) else {
+    let (size_u64, align) = (u64::from(size), (alignment as usize).max(16));
+    let Some(size_usize) = usize::try_from(size_u64).ok().filter(|s| s.checked_add(align).is_some()) else {
         return std::ptr::null_mut();
     };
     if this.is_null() || !align.is_power_of_two() {
         return std::ptr::null_mut();
     }
-    let mut block = vec![0u8; len];
-    let start = block.as_mut_ptr();
-    // SAFETY: the offset is below `align`, so `size` bytes fit after it.
-    let at = unsafe { start.add(start.align_offset(align)) };
     // SAFETY: the title passes one of our lists.
     let uploads = unsafe { &(*this.cast::<List>()).uploads };
-    // Moving the vector keeps its heap block where it is.
-    uploads.lock().unwrap_or_else(|e| e.into_inner()).push(block);
-    with_state(this, |_, s| s.upload_block(at as u64, size));
+    let at = uploads.lock().unwrap_or_else(|e| e.into_inner()).alloc(size_usize, align);
+    with_state(this, |_, s| s.upload_block(at as u64, size_u64));
     at
 }
 
@@ -3219,5 +3283,21 @@ mod pix_table_tests {
             .count();
         assert_eq!(begins, MAX_LIST_EVENT_DEPTH + 1);
         assert_eq!(begins, ends);
+    }
+
+    #[test]
+    fn upload_arena_reuses_chunks_across_resets_and_respects_alignment() {
+        let mut arena = UploadArena::default();
+        let p1 = arena.alloc(128, 64);
+        assert_eq!(p1 as usize % 64, 0);
+        let p2 = arena.alloc(256, 256);
+        assert_eq!(p2 as usize % 256, 0);
+        assert!(p2 as usize >= p1 as usize + 128);
+        assert_eq!(arena.chunks.len(), 1);
+
+        arena.reset();
+        let p3 = arena.alloc(128, 64);
+        assert_eq!(p3, p1);
+        assert_eq!(arena.chunks.len(), 1);
     }
 }
